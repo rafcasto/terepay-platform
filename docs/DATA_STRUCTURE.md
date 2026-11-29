@@ -464,6 +464,39 @@ interface AuditLog {
 
 ---
 
+### 5a. System Errors Collection
+
+**Path:** `systemErrors/{errorId}`
+
+**Purpose:** Operational failures that impacted a customer, surfaced on the admin **Error Log** page (`/admin/errors`, `GET /api/admin/errors`). Written only by the Admin SDK via `recordSystemError()` ([src/lib/errors/system-errors.ts](../src/lib/errors/system-errors.ts)); never readable from the client.
+
+Two sources:
+- `server` — an API route caught an unexpected error or a 5xx `AppError` after authenticating the caller (currently the KYC and application document upload routes).
+- `client` — the browser reported via `POST /api/client-errors` that a request never produced a readable API response: the fetch threw ("Network error"), or the platform edge answered with a non-JSON 413/504 that our route never saw.
+
+**Document Schema:**
+```typescript
+interface SystemError {
+  source: "client" | "server";
+  area: "kyc_upload" | "kyc_upload_delete" | "kyc_submit" | "application_document_upload" | "other";
+  code: string;                 // e.g. FETCH_FAILED, UNREADABLE_RESPONSE, KYC_UPLOAD_FAILED, CONFIG_ERROR
+  message: string;              // ≤ 500 chars
+  httpStatus: number | null;
+  userId: string | null;        // Firebase UID of the affected user
+  customerId: string | null;    // TERE ID when known (resolved from users.customerId / offlineCustomerId)
+  applicationId: string | null;
+  route: string | null;         // API path, no query string
+  context: Record<string, string | number | boolean | null>;  // technical only: docType, fileSize, mimeType, online, page
+  userAgent: string | null;
+  ipAddress: string | null;
+  timestamp: Timestamp;
+}
+```
+
+**Privacy:** no file names, document contents or profile fields are stored. Customer name / email / TERE ID are joined from `users` at read time for admins only.
+
+---
+
 ### 6. Notifications Collection (Optional)
 
 **Path:** `notifications/{notificationId}`

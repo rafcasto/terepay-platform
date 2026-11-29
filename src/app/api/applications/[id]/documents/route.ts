@@ -15,6 +15,7 @@ import {
 } from '@/lib/loan/document-requests';
 import { logSystemCommunication } from '@/lib/loan/communication-log';
 import { isValidYmd, PASSPORT_DOC_TYPES } from '@/lib/validation/schemas';
+import { describeError, recordSystemError, type SystemErrorContext } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
@@ -74,9 +75,13 @@ const UPLOAD_ALLOWED_STATUSES = new Set([
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ip = getClientIp(request);
   let applicationId = '';
+  let callerUid: string | null = null;
+  let offlineCustomerId: string | null = null;
+  let errorContext: SystemErrorContext = {};
 
   try {
     const auth = await withAuth(request, ['applicant']);
+    callerUid = auth.uid;
     const { id } = await params;
     applicationId = id;
 
@@ -86,6 +91,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       throw new AppError('NOT_FOUND', 404, 'Application not found');
     }
     const app = appSnap.data()!;
+    offlineCustomerId = typeof app.offlineCustomerId === 'string' ? app.offlineCustomerId : null;
 
     // Ownership: own application OR a lender-created application the user
     // has claimed via customerId.
@@ -110,6 +116,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const file = form.get('file') as File | null;
     const requestKey = ((form.get('requestKey') as string | null) ?? '').trim() || null;
     const rawTypeInput = ((form.get('type') as string | null) ?? '').trim() || null;
+    errorContext = {
+      docType: rawTypeInput,
+      requestKey,
+      fileSize: file?.size ?? null,
+      mimeType: file?.type ?? null,
+    };
 
     const requestItems = (app.documentRequest?.items as DocumentRequestItem[] | undefined) ?? [];
     let requestItem: DocumentRequestItem | undefined;
@@ -264,9 +276,25 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       data: { documentId, fileName: file.name, type: docType, status: 'pending', requestKey: requestItem?.key, requestComplete },
     });
   } catch (err) {
+    if (!(err instanceof AppError) || err.statusCode >= 500) {
+      await recordSystemError({
+        source: 'server',
+        area: 'application_document_upload',
+        code: err instanceof AppError ? err.code : 'APPLICATION_DOCUMENT_UPLOAD_FAILED',
+        message: describeError(err),
+        httpStatus: err instanceof AppError ? err.statusCode : 500,
+        userId: callerUid,
+        customerId: offlineCustomerId,
+        applicationId: applicationId || null,
+        route: '/api/applications/[id]/documents',
+        context: errorContext,
+        userAgent: request.headers.get('user-agent'),
+        ipAddress: ip,
+      });
+    }
     if (err instanceof AppError) return errorResponse(err);
     await auditLog({
-      userId: 'unknown',
+      userId: callerUid ?? 'unknown',
       action: 'application_document_uploaded',
       targetId: applicationId,
       targetType: 'application',

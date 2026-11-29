@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { describeClientError, reportClientError } from '@/lib/errors/report-client-error';
 import { useRouter } from 'next/navigation';
 import { Card, CardHeader, DropZone, Pill, SelectField, Icons } from '@/components/ui';
 import type { DocumentType } from '@/types/application';
@@ -73,9 +74,36 @@ export default function DocumentUploadCard({
     if (body.requestKey) fd.append('requestKey', body.requestKey);
     if (body.type) fd.append('type', body.type);
     if (body.passportExpiryDate) fd.append('passportExpiryDate', body.passportExpiryDate);
-    const res = await fetch(`/api/applications/${applicationId}/documents`, { method: 'POST', body: fd });
-    const json = await res.json().catch(() => ({} as { error?: { message?: string } }));
-    if (!res.ok) throw new Error(json.error?.message ?? 'Upload failed');
+    const context = { docType: body.type ?? null, requestKey: body.requestKey ?? null, fileSize: file.size, mimeType: file.type };
+    let res: Response;
+    try {
+      res = await fetch(`/api/applications/${applicationId}/documents`, { method: 'POST', body: fd });
+    } catch (err) {
+      // The request never completed — the server cannot have logged it.
+      reportClientError({
+        area: 'application_document_upload',
+        code: 'FETCH_FAILED',
+        message: describeClientError(err),
+        applicationId,
+        route: '/api/applications/[id]/documents',
+        context,
+      });
+      throw new Error('Network error. Please check your connection and try again.');
+    }
+    const json = await res.json().catch(() => null);
+    if (!json) {
+      // Non-JSON body: the platform edge answered (payload too large / timeout).
+      reportClientError({
+        area: 'application_document_upload',
+        code: 'UNREADABLE_RESPONSE',
+        message: `Upload response was not readable (HTTP ${res.status})`,
+        httpStatus: res.status,
+        applicationId,
+        route: '/api/applications/[id]/documents',
+        context,
+      });
+    }
+    if (!res.ok) throw new Error(json?.error?.message ?? `Upload failed (HTTP ${res.status})`);
   };
 
   if (structured) {
