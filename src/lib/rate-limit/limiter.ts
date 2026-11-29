@@ -26,6 +26,8 @@ export const authPasswordResetLimiter = makeLimiter(Ratelimit.slidingWindow(5, '
 export const kycSmsLimiter = makeLimiter(Ratelimit.slidingWindow(3, '10 m'), 'rl:kyc:sms');
 export const paymentLimiter = makeLimiter(Ratelimit.slidingWindow(5, '1 m'), 'rl:payments');
 export const defaultLimiter = makeLimiter(Ratelimit.fixedWindow(60, '1 m'), 'rl:default');
+/** Browser error reports — generous enough for a burst of failed uploads, tight enough to stop log flooding. */
+export const clientErrorLimiter = makeLimiter(Ratelimit.slidingWindow(20, '1 m'), 'rl:client-errors');
 
 /**
  * Apply a rate limiter to an identifier (e.g. IP address).

@@ -550,6 +550,12 @@ export const affordabilityAssessmentSchema = z.object({
   catalogVersionId: z.string(),
   redFlagsAcknowledged: z.record(z.string(), z.string()).optional().default({}),
   recommendation: z.enum(['proceed', 'decline']),
+  /** Why the assessor is proceeding or declining — recorded with the assessment and printed on the report. */
+  recommendationRationale: z
+    .string()
+    .trim()
+    .min(10, 'Recommendation rationale must be at least 10 characters')
+    .max(2000, 'Recommendation rationale must be 2000 characters or fewer'),
   assessedAmount: z.number().min(200).max(2000).optional(),
   /** Completed AI credit assessment job to attach to this assessment (see creditAssessmentRequestSchema). */
   creditAssessmentId: z.string().regex(/^[0-9]{14}-[0-9a-f]{8}$/, 'Invalid assessment id').optional(),
@@ -874,3 +880,29 @@ export const adminCreditAssessmentModelSchema = z.object({
 });
 
 export type AdminCreditAssessmentModelInput = z.infer<typeof adminCreditAssessmentModelSchema>;
+
+/** Body for POST /api/client-errors — browser-reported request failure. */
+export const clientErrorReportSchema = z.object({
+  area: z.enum(['kyc_upload', 'kyc_upload_delete', 'kyc_submit', 'application_document_upload', 'other']),
+  message: z.string().trim().min(1).max(500),
+  code: z.string().trim().min(1).max(64).optional(),
+  httpStatus: z.number().int().min(0).max(999).nullable().optional(),
+  applicationId: z.string().trim().min(1).max(128).optional(),
+  route: z.string().trim().min(1).max(200).optional(),
+  context: z
+    .record(
+      z.string().max(64),
+      z.union([z.string().max(200), z.number().finite(), z.boolean(), z.null()]),
+    )
+    .refine((v) => Object.keys(v).length <= 20, { message: 'Too many context keys' })
+    .optional(),
+});
+
+export type ClientErrorReportInput = z.infer<typeof clientErrorReportSchema>;
+
+/** Query for GET /api/admin/errors. */
+export const adminErrorsQuerySchema = z.object({
+  range: z.enum(['24h', '7d', '30d']).default('7d'),
+  area: z.enum(['kyc_upload', 'kyc_upload_delete', 'kyc_submit', 'application_document_upload', 'other']).optional(),
+  source: z.enum(['client', 'server']).optional(),
+});

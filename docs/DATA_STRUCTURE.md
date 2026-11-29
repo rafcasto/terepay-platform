@@ -177,7 +177,13 @@ interface LenderProfile {
 interface LoanApplication {
   // Identifiers
   applicationId: string;                 // UUID
+  referenceNumber: string;               // Loan reference shown to the borrower, e.g. TPN202600001
+                                         // (TPN20 + YY + 5-digit yearly sequence; src/lib/loan/reference.ts).
+                                         // Issued on applicant submit or lender on-behalf creation.
+                                         // Legacy TP-2026-00001 values are kept as-is.
   applicantId: string;                   // Reference to users/{userId}
+  offlineCustomerId?: string;            // TERE ID when raised for an offline customer. Repointed by
+                                         // POST /api/customers/[id]/change-id (src/lib/customers/customer-id.ts)
   // Single-lender model: no lenderId field needed. The lender sees all submitted applications.
   
   // Status Tracking
@@ -458,6 +464,39 @@ interface AuditLog {
 
 ---
 
+### 5a. System Errors Collection
+
+**Path:** `systemErrors/{errorId}`
+
+**Purpose:** Operational failures that impacted a customer, surfaced on the admin **Error Log** page (`/admin/errors`, `GET /api/admin/errors`). Written only by the Admin SDK via `recordSystemError()` ([src/lib/errors/system-errors.ts](../src/lib/errors/system-errors.ts)); never readable from the client.
+
+Two sources:
+- `server` — an API route caught an unexpected error or a 5xx `AppError` after authenticating the caller (currently the KYC and application document upload routes).
+- `client` — the browser reported via `POST /api/client-errors` that a request never produced a readable API response: the fetch threw ("Network error"), or the platform edge answered with a non-JSON 413/504 that our route never saw.
+
+**Document Schema:**
+```typescript
+interface SystemError {
+  source: "client" | "server";
+  area: "kyc_upload" | "kyc_upload_delete" | "kyc_submit" | "application_document_upload" | "other";
+  code: string;                 // e.g. FETCH_FAILED, UNREADABLE_RESPONSE, KYC_UPLOAD_FAILED, CONFIG_ERROR
+  message: string;              // ≤ 500 chars
+  httpStatus: number | null;
+  userId: string | null;        // Firebase UID of the affected user
+  customerId: string | null;    // TERE ID when known (resolved from users.customerId / offlineCustomerId)
+  applicationId: string | null;
+  route: string | null;         // API path, no query string
+  context: Record<string, string | number | boolean | null>;  // technical only: docType, fileSize, mimeType, online, page
+  userAgent: string | null;
+  ipAddress: string | null;
+  timestamp: Timestamp;
+}
+```
+
+**Privacy:** no file names, document contents or profile fields are stored. Customer name / email / TERE ID are joined from `users` at read time for admins only.
+
+---
+
 ### 6. Notifications Collection (Optional)
 
 **Path:** `notifications/{notificationId}`
@@ -502,6 +541,48 @@ interface Notification {
 - Section definitions + defaults live in `src/types/content.ts`; the editor's page/menu structure (which sections appear on which `/content-editor/*` page) lives in [src/lib/content/pages.ts](../src/lib/content/pages.ts).
 - Client trees read content through `SiteContentProvider` / `useSiteContent()` ([src/lib/content/SiteContentContext.tsx](../src/lib/content/SiteContentContext.tsx)), fed by the nearest server layout.
 - No PII. Every save is audit-logged as `content_section_updated`.
+
+### 8. Offline Customers Collection
+
+**Path:** `offlineCustomers/{customerId}` — the document ID **is** the friendly TERE ID (`TERE001`).
+
+```typescript
+interface OfflineCustomer {
+  customerId: string;            // Same as the document ID
+  firstName: string;             // 🔒
+  lastName: string;              // 🔒
+  email: string;                 // 🔒 used for 3-way claim verification
+  dateOfBirth: string;           // 🔒 YYYY-MM-DD
+  phone?: string;                // 🔒
+  notes?: string;
+  status: "unlinked" | "linked";
+  linkedUid?: string;            // users/{uid} once claimed
+  createdByLenderId: string;
+  previousCustomerIds?: string[];// History when a lender changes the ID (see below)
+  createdAt: Timestamp;
+  updatedAt?: Timestamp;
+}
+```
+
+**Changing a customer ID.** Lenders can edit the ID from the Customers page. `renameCustomerId()`
+([src/lib/customers/customer-id.ts](../src/lib/customers/customer-id.ts)) moves the document to the
+new key, repoints `users.customerId` and `loanApplications.offlineCustomerId`, appends the old ID to
+`previousCustomerIds`, and bumps `settings/customerIdCounter` past the new number — all in one
+transaction. Historic Qippay `statement_reference` values, audit entries and PDFs keep the old ID.
+
+### 9. Affordability Assessments Collection
+
+**Path:** `affordabilityAssessments/{assessmentId}` — see `AffordabilityAssessment` in
+[src/types/application.ts](../src/types/application.ts) for the full shape. Key decision fields:
+
+```typescript
+  hardDeclineTriggers: string[];
+  surplusRating: "affordable" | "marginal" | "high_risk" | "not_affordable";
+  recommendation: "proceed" | "decline";
+  recommendationRationale?: string;   // Assessor's written reasons (why affordable / why declined).
+                                      // Required on new assessments (10–2000 chars); printed in the
+                                      // report (§7) and shown on the lender's application page.
+```
 
 ## Data Relationships & Constraints
 

@@ -5,6 +5,8 @@ import { AppError, errorResponse, internalError } from '@/lib/utils/api-error';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { getDriveClient, getOrCreateSubfolder } from '@/lib/gdrive/client';
+import { getClientIp } from '@/lib/utils/audit';
+import { describeError, recordSystemError, type SystemErrorContext } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,12 +30,16 @@ const ALLOWED_MIME_TYPES = new Set([
  * Returns: { driveFileId, fileName, mimeType }
  */
 export async function POST(request: NextRequest) {
+  let callerUid: string | null = null;
+  let errorContext: SystemErrorContext = {};
   try {
     const { uid } = await withAuth(request, ['applicant']);
+    callerUid = uid;
 
     const formData = await request.formData();
     const file = formData.get('file') as File | null;
     const docType = formData.get('docType') as string | null;
+    errorContext = { docType, fileSize: file?.size ?? null, mimeType: file?.type ?? null };
 
     if (!file) {
       return errorResponse(new AppError('VALIDATION_ERROR', 422, 'No file provided'));
@@ -101,6 +107,22 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ driveFileId, fileName, mimeType });
   } catch (err) {
+    // Surface every server-side failure (5xx) to the admin error log so the
+    // impacted applicant can be identified — validation 4xx stays out.
+    if (!(err instanceof AppError) || err.statusCode >= 500) {
+      await recordSystemError({
+        source: 'server',
+        area: 'kyc_upload',
+        code: err instanceof AppError ? err.code : 'KYC_UPLOAD_FAILED',
+        message: describeError(err),
+        httpStatus: err instanceof AppError ? err.statusCode : 500,
+        userId: callerUid,
+        route: '/api/kyc/upload',
+        context: errorContext,
+        userAgent: request.headers.get('user-agent'),
+        ipAddress: getClientIp(request),
+      });
+    }
     if (err instanceof AppError) return errorResponse(err);
     console.error('[kyc/upload] Unexpected error:', err);
     return internalError();
@@ -116,8 +138,10 @@ export async function POST(request: NextRequest) {
  * Expects JSON body: { driveFileId: string, docType: string }
  */
 export async function DELETE(request: NextRequest) {
+  let callerUid: string | null = null;
   try {
     const { uid } = await withAuth(request, ['applicant']);
+    callerUid = uid;
 
     const body = await request.json();
     const driveFileId = body?.driveFileId as string | undefined;
@@ -150,6 +174,19 @@ export async function DELETE(request: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (err) {
+    if (!(err instanceof AppError) || err.statusCode >= 500) {
+      await recordSystemError({
+        source: 'server',
+        area: 'kyc_upload_delete',
+        code: err instanceof AppError ? err.code : 'KYC_UPLOAD_DELETE_FAILED',
+        message: describeError(err),
+        httpStatus: err instanceof AppError ? err.statusCode : 500,
+        userId: callerUid,
+        route: '/api/kyc/upload',
+        userAgent: request.headers.get('user-agent'),
+        ipAddress: getClientIp(request),
+      });
+    }
     if (err instanceof AppError) return errorResponse(err);
     console.error('[kyc/upload] DELETE unexpected error:', err);
     return internalError();
