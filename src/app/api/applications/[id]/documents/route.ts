@@ -15,12 +15,13 @@ import {
 } from '@/lib/loan/document-requests';
 import { logSystemCommunication } from '@/lib/loan/communication-log';
 import { isValidYmd, PASSPORT_DOC_TYPES } from '@/lib/validation/schemas';
+import { UPLOAD_MAX_BYTES, uploadTooLargeMessage } from '@/lib/uploads/limits';
 import { describeError, recordSystemError, type SystemErrorContext } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
-// 10 MB per file — matches the design handoff and existing KYC upload limit.
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+// Shared with the browser — see src/lib/uploads/limits.ts for why it is 4 MB.
+const MAX_FILE_SIZE = UPLOAD_MAX_BYTES;
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -138,7 +139,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       throw new AppError('VALIDATION_ERROR', 422, 'No file provided');
     }
     if (file.size > MAX_FILE_SIZE) {
-      throw new AppError('FILE_TOO_LARGE', 413, 'File must be smaller than 10 MB');
+      throw new AppError('FILE_TOO_LARGE', 413, uploadTooLargeMessage(file.type === 'application/pdf' ? 'pdf' : 'file'));
     }
     if (!ALLOWED_MIME_TYPES.has(file.type)) {
       throw new AppError(

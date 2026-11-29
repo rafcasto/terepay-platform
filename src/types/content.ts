@@ -971,7 +971,7 @@ export const DEFAULT_CONTENT: Record<string, ContentSectionValues> = {
   'onboarding.identity': {
     title: 'Verify your identity',
     subtitle:
-      'Upload clear photos or scans of the required documents. Files must be JPEG, PNG, WebP, or PDF — max 10 MB each.',
+      'Upload clear photos or scans of the required documents. Files must be JPEG, PNG, WebP, or PDF. Photos are resized automatically; PDFs must be under 4 MB.',
     primaryDocLabel: 'Primary ID document',
     nzLicenceDesc: "Upload the front and back of your NZ Driver's Licence.",
     nzPassportDesc: 'Upload the photo page of your NZ Passport.',
