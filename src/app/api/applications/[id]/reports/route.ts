@@ -7,11 +7,12 @@ import { getDriveClient, getOrCreateSubfolder } from '@/lib/gdrive/client';
 import { AppError, errorResponse, internalError } from '@/lib/utils/api-error';
 import { auditLog, getClientIp } from '@/lib/utils/audit';
 import { checkRateLimit, defaultLimiter } from '@/lib/rate-limit/limiter';
+import { UPLOAD_MAX_BYTES, uploadTooLargeMessage } from '@/lib/uploads/limits';
 
 export const dynamic = 'force-dynamic';
 
-// Max file size: 10 MB
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+// Shared with the browser — see src/lib/uploads/limits.ts for why it is 4 MB.
+const MAX_FILE_SIZE = UPLOAD_MAX_BYTES;
 const ALLOWED_MIME_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png']);
 const PROVIDERS = new Set(['datazoo', 'centrix', 'affordability']);
 
@@ -65,7 +66,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       throw new AppError('VALIDATION_ERROR', 422, 'Invalid report provider');
     }
     if (file.size > MAX_FILE_SIZE) {
-      throw new AppError('FILE_TOO_LARGE', 413, 'File must be smaller than 10 MB');
+      throw new AppError('FILE_TOO_LARGE', 413, uploadTooLargeMessage(file.type === 'application/pdf' ? 'pdf' : 'file'));
     }
     if (!ALLOWED_MIME_TYPES.has(file.type)) {
       throw new AppError('INVALID_FILE_TYPE', 415, 'Only PDF, JPEG and PNG files are accepted');

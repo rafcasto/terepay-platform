@@ -251,7 +251,7 @@ Required documents by immigration status:
 | `student_visa` | Passport + Visa |
 
 UI:
-- Card per document type showing what to upload and an accepted formats note (JPG, PNG, PDF — max 10 MB).
+- Card per document type showing what to upload and an accepted formats note (JPG, PNG, PDF — photos resized in the browser, PDFs max 4 MB; see `src/lib/uploads/limits.ts`).
 - Drag-and-drop zone with a file input fallback.
 - Upload-in-progress indicator (spinner + percentage if Firebase Storage progress events available).
 - Once all required documents are uploaded → show a "Review & Submit" state before calling the API.
@@ -417,7 +417,7 @@ Add to `emulator-data/auth_export/config.json` (or firebase.json emulator config
 |------|-----------|------------|
 | Firebase SMS cost spikes from abuse | Medium | Rate limit (3 SMS / 10 min per phone) + invisible reCAPTCHA |
 | User abandons KYC midway | High | Persist each step's data to Firestore as they complete it; step resolution picks up where they left off |
-| Document uploads are large | Medium | Enforce 10 MB max client-side before upload; Firebase Storage has configurable quotas |
+| Document uploads are large | Medium | Vercel rejects request bodies over 4.5 MB at the edge (HTML 413 → "Network error"). Images are downscaled/re-encoded in the browser (`prepareFileForUpload()`), PDFs are capped at 4 MB client- and server-side (`UPLOAD_MAX_BYTES`) |
 | `linkWithCredential` fails if phone already on another account | Low | Firebase throws `auth/credential-already-in-use`; show clear error asking user to use a different number |
 | Firebase Phone Auth not available on Spark plan | High (production) | Document that the Firebase project **must** be on Blaze plan before enabling the `kycOnboarding` flag in production |
 | Lender reviews sensitive documents | Medium | Storage rules + server-side signed URL generation with audit logging |

@@ -23,7 +23,7 @@ function fmtBytes(n?: number) {
 export function DropZone({
   accept = '.pdf,.csv,image/*',
   multiple = true,
-  maxSizeMb = 10,
+  maxSizeMb = 4,
   onFiles,
   files = [],
   onRemove,
@@ -31,11 +31,22 @@ export function DropZone({
 }: DropZoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
+  const [skipped, setSkipped] = useState<string | null>(null);
 
+  // Images of any size go through — the upload path resizes them in the
+  // browser. Everything else (PDF, CSV) must already fit, and a file we skip
+  // is named rather than silently dropped.
   const handle = (list: FileList | null) => {
     if (!list) return;
-    const arr = Array.from(list).filter((f) => f.size <= maxSizeMb * 1024 * 1024);
-    if (arr.length) onFiles(arr);
+    const all = Array.from(list);
+    const ok = all.filter((f) => f.type.startsWith('image/') || f.size <= maxSizeMb * 1024 * 1024);
+    const rejected = all.filter((f) => !ok.includes(f));
+    setSkipped(
+      rejected.length
+        ? `${rejected.map((f) => f.name).join(', ')} ${rejected.length === 1 ? 'is' : 'are'} over ${maxSizeMb} MB and ${rejected.length === 1 ? 'was' : 'were'} not added.`
+        : null,
+    );
+    if (ok.length) onFiles(ok);
   };
 
   return (
@@ -62,7 +73,7 @@ export function DropZone({
         </div>
         <p className="text-sm font-semibold text-text">Drop files here or click to upload</p>
         <p className="text-xs text-muted mt-1">
-          {hint ?? `PDF, CSV, or images · up to ${maxSizeMb} MB each`}
+          {hint ?? `PDF, CSV, or images · photos are resized automatically · PDFs up to ${maxSizeMb} MB`}
         </p>
         <input
           ref={inputRef}
@@ -73,6 +84,12 @@ export function DropZone({
           onChange={(e: ChangeEvent<HTMLInputElement>) => handle(e.target.files)}
         />
       </button>
+
+      {skipped && (
+        <p role="status" className="mt-2 text-xs font-medium text-danger-text">
+          {skipped}
+        </p>
+      )}
 
       {files.length > 0 && (
         <ul className="mt-3 space-y-2">

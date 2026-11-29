@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { describeClientError, reportClientError } from '@/lib/errors/report-client-error';
+import { prepareFileForUpload, UploadTooLargeError } from '@/lib/uploads/prepare-upload';
 import { useRouter } from 'next/navigation';
 import { Icons } from '@/components/ui';
 import { Spinner } from '../_components/Spinner';
@@ -151,9 +152,20 @@ export default function KycIdentityPage() {
     const effectiveDocType =
       slots[index].docType === 'nz_id_primary' ? primaryDocType : slots[index].docType;
 
+    // Shrink large photos in the browser first — anything over Vercel's 4.5 MB
+    // body cap is rejected at the edge before our API can even answer.
+    let prepared: File;
+    try {
+      prepared = (await prepareFileForUpload(file)).file;
+    } catch (err) {
+      const message = err instanceof UploadTooLargeError ? err.message : 'We could not read that file. Try a different photo or PDF.';
+      setSlots((prev) => prev.map((s, i) => (i === index ? { ...s, uploading: false, error: message } : s)));
+      return;
+    }
+
     try {
       const formData = new FormData();
-      formData.append('file', file);
+      formData.append('file', prepared);
       formData.append('docType', effectiveDocType);
 
       const res = await fetch('/api/kyc/upload', { method: 'POST', body: formData });
@@ -170,7 +182,7 @@ export default function KycIdentityPage() {
             message: `Upload response was not readable (HTTP ${res.status})`,
             httpStatus: res.status,
             route: '/api/kyc/upload',
-            context: { docType: effectiveDocType, fileSize: file.size, mimeType: file.type },
+            context: { docType: effectiveDocType, fileSize: prepared.size, mimeType: prepared.type, originalSize: file.size },
           });
         }
         setSlots((prev) =>
@@ -196,7 +208,7 @@ export default function KycIdentityPage() {
         code: 'FETCH_FAILED',
         message: describeClientError(err),
         route: '/api/kyc/upload',
-        context: { docType: effectiveDocType, fileSize: file.size, mimeType: file.type },
+        context: { docType: effectiveDocType, fileSize: prepared.size, mimeType: prepared.type, originalSize: file.size },
       });
       setSlots((prev) =>
         prev.map((s, i) =>
