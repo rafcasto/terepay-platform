@@ -83,5 +83,13 @@ service cloud.firestore {
       allow read: if false;
       allow write: if false;
     }
+
+    // -------------------------------------------------------------------------
+    // System Errors Collection (write-only via Admin SDK, read via /api/admin/errors)
+    // -------------------------------------------------------------------------
+    match /systemErrors/{docId} {
+      allow read: if false;
+      allow write: if false;
+    }
   }
 }

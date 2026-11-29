@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { describeClientError, reportClientError } from '@/lib/errors/report-client-error';
 import { useRouter } from 'next/navigation';
 import { Icons } from '@/components/ui';
 import { Spinner } from '../_components/Spinner';
@@ -156,13 +157,26 @@ export default function KycIdentityPage() {
       formData.append('docType', effectiveDocType);
 
       const res = await fetch('/api/kyc/upload', { method: 'POST', body: formData });
-      const data = await res.json();
+      // A non-JSON body means the platform edge answered (payload too large,
+      // function timeout) and our API never saw the request — report it so
+      // the admin error log shows who was affected.
+      const data = await res.json().catch(() => null);
 
-      if (!res.ok) {
+      if (!res.ok || !data) {
+        if (!data) {
+          reportClientError({
+            area: 'kyc_upload',
+            code: 'UNREADABLE_RESPONSE',
+            message: `Upload response was not readable (HTTP ${res.status})`,
+            httpStatus: res.status,
+            route: '/api/kyc/upload',
+            context: { docType: effectiveDocType, fileSize: file.size, mimeType: file.type },
+          });
+        }
         setSlots((prev) =>
           prev.map((s, i) =>
             i === index
-              ? { ...s, uploading: false, error: data.error?.message ?? 'Upload failed. Please try again.' }
+              ? { ...s, uploading: false, error: data?.error?.message ?? 'Upload failed. Please try again.' }
               : s,
           ),
         );
@@ -176,7 +190,14 @@ export default function KycIdentityPage() {
             : s,
         ),
       );
-    } catch {
+    } catch (err) {
+      reportClientError({
+        area: 'kyc_upload',
+        code: 'FETCH_FAILED',
+        message: describeClientError(err),
+        route: '/api/kyc/upload',
+        context: { docType: effectiveDocType, fileSize: file.size, mimeType: file.type },
+      });
       setSlots((prev) =>
         prev.map((s, i) =>
           i === index ? { ...s, uploading: false, error: 'Network error. Please try again.' } : s,
@@ -238,13 +259,28 @@ export default function KycIdentityPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ documents }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setSubmitError(data.error?.message ?? 'Failed to submit. Please try again.');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        if (!data) {
+          reportClientError({
+            area: 'kyc_submit',
+            code: 'UNREADABLE_RESPONSE',
+            message: `Submit response was not readable (HTTP ${res.status})`,
+            httpStatus: res.status,
+            route: '/api/kyc/documents',
+          });
+        }
+        setSubmitError(data?.error?.message ?? 'Failed to submit. Please try again.');
         return;
       }
       router.push('/applicant/dashboard');
-    } catch {
+    } catch (err) {
+      reportClientError({
+        area: 'kyc_submit',
+        code: 'FETCH_FAILED',
+        message: describeClientError(err),
+        route: '/api/kyc/documents',
+      });
       setSubmitError('Network error. Please check your connection.');
     } finally {
       setSubmitting(false);
