@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { prepareFileForUpload } from '@/lib/uploads/prepare-upload';
 import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import ConsoleIcon, { type ConsoleIconName } from '@/components/lender/ConsoleIcon';
@@ -789,8 +790,10 @@ function ReportUploader({
     setUploading(true);
     setError(null);
     try {
+      // Shrink large scans in the browser first — Vercel rejects bodies over 4.5 MB at the edge.
+      const { file: prepared } = await prepareFileForUpload(file);
       const fd = new FormData();
-      fd.append('file', file);
+      fd.append('file', prepared);
       fd.append('provider', provider);
       const res = await fetch(`/api/applications/${applicationId}/reports`, { method: 'POST', body: fd });
       if (!res.ok) {
@@ -834,7 +837,7 @@ function ReportUploader({
       </button>
       {error && <p className="mt-2 text-xs text-[var(--danger-700)]">{error}</p>}
       <p className="mt-2 text-xs text-[var(--text-muted)]">
-        PDF, JPEG or PNG up to 10 MB. Stored on the customer&apos;s profile and reused across future
+        PDF up to 4 MB, or a JPEG / PNG scan (resized automatically). Stored on the customer&apos;s profile and reused across future
         applications.
       </p>
     </div>

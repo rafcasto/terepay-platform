@@ -5,13 +5,14 @@ import { AppError, errorResponse, internalError } from '@/lib/utils/api-error';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { getDriveClient, getOrCreateSubfolder } from '@/lib/gdrive/client';
+import { UPLOAD_MAX_BYTES, uploadTooLargeMessage } from '@/lib/uploads/limits';
 import { getClientIp } from '@/lib/utils/audit';
 import { describeError, recordSystemError, type SystemErrorContext } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
-// Max file size: 10 MB
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+// Shared with the browser — see src/lib/uploads/limits.ts for why it is 4 MB.
+const MAX_FILE_SIZE = UPLOAD_MAX_BYTES;
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -48,7 +49,7 @@ export async function POST(request: NextRequest) {
       return errorResponse(new AppError('VALIDATION_ERROR', 422, 'Document type is required'));
     }
     if (file.size > MAX_FILE_SIZE) {
-      return errorResponse(new AppError('FILE_TOO_LARGE', 413, 'File must be smaller than 10 MB'));
+      return errorResponse(new AppError('FILE_TOO_LARGE', 413, uploadTooLargeMessage(file.type === 'application/pdf' ? 'pdf' : 'file')));
     }
     if (!ALLOWED_MIME_TYPES.has(file.type)) {
       return errorResponse(new AppError('INVALID_FILE_TYPE', 415, 'Only JPEG, PNG, WebP, and PDF files are accepted'));

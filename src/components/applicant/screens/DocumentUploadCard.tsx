@@ -2,6 +2,8 @@
 
 import { useState } from 'react';
 import { describeClientError, reportClientError } from '@/lib/errors/report-client-error';
+import { prepareFileForUpload } from '@/lib/uploads/prepare-upload';
+import { UPLOAD_MAX_LABEL } from '@/lib/uploads/limits';
 import { useRouter } from 'next/navigation';
 import { Card, CardHeader, DropZone, Pill, SelectField, Icons } from '@/components/ui';
 import type { DocumentType } from '@/types/application';
@@ -69,12 +71,22 @@ export default function DocumentUploadCard({
     file: File,
     body: { requestKey?: string; type?: DocumentType; passportExpiryDate?: string },
   ) => {
+    // Shrink large photos in the browser first — anything over Vercel's 4.5 MB
+    // body cap is rejected at the edge before our API can even answer.
+    // `UploadTooLargeError` carries a user-facing message and surfaces as-is.
+    const prepared = (await prepareFileForUpload(file)).file;
     const fd = new FormData();
-    fd.append('file', file);
+    fd.append('file', prepared);
     if (body.requestKey) fd.append('requestKey', body.requestKey);
     if (body.type) fd.append('type', body.type);
     if (body.passportExpiryDate) fd.append('passportExpiryDate', body.passportExpiryDate);
-    const context = { docType: body.type ?? null, requestKey: body.requestKey ?? null, fileSize: file.size, mimeType: file.type };
+    const context = {
+      docType: body.type ?? null,
+      requestKey: body.requestKey ?? null,
+      fileSize: prepared.size,
+      mimeType: prepared.type,
+      originalSize: file.size,
+    };
     let res: Response;
     try {
       res = await fetch(`/api/applications/${applicationId}/documents`, { method: 'POST', body: fd });
@@ -339,10 +351,10 @@ function RequestSlot({
           <DropZone
             accept={item.accept ?? DEFAULT_ACCEPT}
             multiple
-            maxSizeMb={10}
+            maxSizeMb={4}
             onFiles={handleFiles}
             files={pendingUploads}
-            hint={`${(item.accept ?? DEFAULT_ACCEPT).replace(/\./g, '').toUpperCase().replace(/,/g, ', ')} · up to 10 MB each`}
+            hint={`${(item.accept ?? DEFAULT_ACCEPT).replace(/\./g, '').toUpperCase().replace(/,/g, ', ')} · photos are resized automatically · PDFs up to ${UPLOAD_MAX_LABEL}`}
           />
           {fulfilled && (
             <button type="button" onClick={() => setOpen(false)} className="mt-2 text-xs font-semibold text-muted hover:text-text">
@@ -397,7 +409,7 @@ function ExtraUpload({
     <div className="mt-5 rounded-2xl border border-dashed border-border p-4">
       <p className="mb-2 text-sm font-semibold text-text">Anything else</p>
       <p className="mb-3 text-xs text-muted">Only use this for documents your lender didn&apos;t list above.</p>
-      <DropZone accept={DEFAULT_ACCEPT} multiple maxSizeMb={10} onFiles={handleFiles} files={uploading} />
+      <DropZone accept={DEFAULT_ACCEPT} multiple maxSizeMb={4} onFiles={handleFiles} files={uploading} hint={`PDF, JPEG, PNG, WebP, or CSV · photos are resized automatically · PDFs up to ${UPLOAD_MAX_LABEL}`} />
     </div>
   );
 }
@@ -492,10 +504,10 @@ function GenericUpload({
         <DropZone
           accept={DEFAULT_ACCEPT}
           multiple
-          maxSizeMb={10}
+          maxSizeMb={4}
           onFiles={handleFiles}
           files={uploading}
-          hint="PDF, JPEG, PNG, WebP, or CSV · up to 10 MB each"
+          hint={`PDF, JPEG, PNG, WebP, or CSV · photos are resized automatically · PDFs up to ${UPLOAD_MAX_LABEL}`}
         />
       </div>
 
