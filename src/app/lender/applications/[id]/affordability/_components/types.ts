@@ -59,9 +59,9 @@ export const EMPTY_CHECKLIST: Checklist = {
 };
 
 // ─── Wizard layout ───────────────────────────────────────────────────────────
-// The Data Collection Checklist is deliberately the LAST step: it is the
-// lender's sign-off immediately before the assessment is submitted and the
-// loan can be approved.
+// Compliance & Documents is deliberately the LAST step: it is the lender's
+// sign-off immediately before the assessment is submitted and the loan can be
+// approved. A decline is recorded from Results & Decision and never reaches it.
 
 export const WIZARD_LAYOUT_VERSION = 2;
 
@@ -78,7 +78,7 @@ export const STEP_LABELS = [
   'Income Verification',
   'Expense Verification',
   'Results & Decision',
-  'Data Collection Checklist',
+  'Compliance & Documents',
 ] as const;
 
 /** CCCFA affordability needs at least this much bank-statement history. */
