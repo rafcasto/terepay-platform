@@ -635,7 +635,7 @@ const AffordabilityReportDocument = ({ assessment, application, creditAssessment
         <Text style={styles.fspLine}>FSP1007414 | NZBN: 9429052055232</Text>
         <View style={styles.divider} />
 
-        {/* Section 8 – Data Collection Checklist (final sign-off before approval) */}
+        {/* Section 8 – Compliance & Documents checklist (final sign-off before approval) */}
         <SectionTitle title="8. DATA COLLECTION CHECKLIST" />
         <Text style={{ fontSize: 8, marginBottom: 6 }}>
           Completed by the assessor as the final step before the assessment was recorded.
