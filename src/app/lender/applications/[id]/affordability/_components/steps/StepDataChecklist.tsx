@@ -23,8 +23,11 @@ interface Props {
 
 /**
  * Final step of the affordability wizard — the lender's sign-off that every
- * piece of evidence was collected and sighted. Submitting records the
- * assessment; only then can the loan be approved.
+ * piece of compliance evidence was collected and sighted. Submitting records
+ * the assessment; only then can the loan be approved. Declines are normally
+ * recorded from Results & Decision and never reach this step; if one does
+ * (resumed draft, or a hard decline triggered by a date entered here) the
+ * checklist is not required and the decline can be recorded directly.
  */
 export default function StepDataChecklist({
   checklist,
@@ -47,10 +50,10 @@ export default function StepDataChecklist({
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="font-display text-xl font-bold text-[var(--text-strong)]">Data Collection Checklist</h2>
+        <h2 className="font-display text-xl font-bold text-[var(--text-strong)]">Compliance &amp; Documents</h2>
         <p className="mt-1 text-sm text-[var(--text-muted)]">
-          Final sign-off before the assessment is recorded. Confirm every item was obtained and sighted — the loan
-          cannot be approved until this checklist is complete.
+          Final sign-off before the assessment is recorded. Confirm every compliance item was obtained and the
+          documents sighted — the loan cannot be approved until this checklist is complete.
         </p>
       </div>
 
@@ -204,9 +207,17 @@ export default function StepDataChecklist({
               : 'border-[var(--success-700)]/30 bg-[var(--success-50)] text-[var(--success-700)]'
           }`}
         >
-          Recommendation to be recorded:{' '}
-          <span className="font-bold">{effectiveRecommendation === 'decline' ? 'Decline application' : 'Proceed to credit check'}</span>
-          . Go back to Results &amp; Decision to change it.
+          {effectiveRecommendation === 'decline' ? (
+            <>
+              Decision to be recorded: <span className="font-bold">Decline</span>. The checklist is not required for a
+              decline — you can submit now, or go back to Results &amp; Decision to change the decision.
+            </>
+          ) : (
+            <>
+              Decision to be recorded: <span className="font-bold">Approve</span> — confirm the compliance evidence
+              above. Go back to Results &amp; Decision to change it.
+            </>
+          )}
         </div>
       )}
 
@@ -245,7 +256,7 @@ export default function StepDataChecklist({
             effectiveRecommendation === 'decline' ? 'bg-[var(--danger-700)]' : 'bg-[var(--success-700)]',
           ].join(' ')}
         >
-          {loading ? 'Submitting…' : effectiveRecommendation === 'decline' ? 'Submit Decline' : 'Submit Assessment'}
+          {loading ? 'Submitting…' : effectiveRecommendation === 'decline' ? 'Record decline and exit' : 'Submit Assessment'}
         </button>
       </div>
     </div>

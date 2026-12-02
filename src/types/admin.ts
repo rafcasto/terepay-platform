@@ -246,3 +246,26 @@ export interface CreditAssessmentModelSettings {
   updatedAt?: Timestamp;
   updatedBy?: string;
 }
+
+// ---------------------------------------------------------------------------
+// Lending — lender workload
+// ---------------------------------------------------------------------------
+
+/**
+ * Firestore `systemConfig/lending`. Caps how many applications one lender can
+ * have in assessment (`under_assessment` / `waiting_for_docs` / `credit_check`)
+ * at the same time; the claim route refuses a claim past it. Admin only.
+ * Implements LMS requirement F-ASS-004 (configurable, default 10).
+ */
+export interface LendingSettings {
+  maxActiveApplicationsPerLender: number;
+  updatedAt?: Timestamp;
+  updatedBy?: string;
+}
+
+export const DEFAULT_LENDING_SETTINGS: LendingSettings = {
+  maxActiveApplicationsPerLender: 10,
+};
+
+export const MAX_ACTIVE_PER_LENDER_MIN = 1;
+export const MAX_ACTIVE_PER_LENDER_MAX = 100;

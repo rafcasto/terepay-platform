@@ -285,6 +285,13 @@ export default function AffordabilityForm({
       hardDeclines.push('Visa expires before loan completion + 3-month buffer');
   }
   const effectiveRecommendation: 'proceed' | 'decline' = hardDeclines.length > 0 ? 'decline' : recommendation;
+  // A decline is recorded from Results & Decision; the compliance checklist is skipped.
+  const notRequiredSteps = effectiveRecommendation === 'decline' ? [STEP.checklist] : [];
+  // Advisory AI result for the decision card — only a finished run for the current amount.
+  const aiResult =
+    creditAssessment?.status === 'done' && creditAssessment.payload?.application.loan_amount === assessedAmount
+      ? (creditAssessment.result ?? null)
+      : null;
 
   const saveDraft = (step: number) => {
     // Fire-and-forget — the wizard never blocks on the draft write.
@@ -304,10 +311,17 @@ export default function AffordabilityForm({
     }).catch(() => undefined);
   };
 
-  const submit = async () => {
-    // The rationale is validated again here because a draft saved before the
-    // field existed can resume straight onto this step.
-    const errors = [...validateResults(recommendationRationale), ...validateChecklist(checklist, isCitizen)];
+  /**
+   * Record the assessment. A decline needs only the rationale (the compliance
+   * checklist is not required to say no); an approve needs the full checklist.
+   * The rationale is validated again here because a draft saved before the
+   * field existed can resume straight onto the last step.
+   */
+  const record = async () => {
+    const errors = [
+      ...validateResults(recommendationRationale),
+      ...(effectiveRecommendation === 'decline' ? [] : validateChecklist(checklist, isCitizen)),
+    ];
     if (errors.length > 0) {
       setStepErrors(errors);
       return;
@@ -385,7 +399,7 @@ export default function AffordabilityForm({
           <p className="mt-1 text-xs text-white/40">Affordability assessment</p>
         </div>
 
-        <AffordabilityStepTracker currentStep={currentStep} />
+        <AffordabilityStepTracker currentStep={currentStep} notRequired={notRequiredSteps} />
 
         <div className="mt-auto flex flex-col gap-4 pt-10">
           <Link
@@ -422,7 +436,7 @@ export default function AffordabilityForm({
 
         {/* Mobile step progress */}
         <div className="bg-[var(--ink-950)] pb-2 sm:hidden">
-          <AffordabilityStepTracker currentStep={currentStep} />
+          <AffordabilityStepTracker currentStep={currentStep} notRequired={notRequiredSteps} />
         </div>
 
         {/* Scrollable content */}
@@ -483,6 +497,11 @@ export default function AffordabilityForm({
                 validationErrors={stepErrors}
                 onNext={next}
                 onBack={back}
+                onRecordDecline={record}
+                submitting={loading}
+                submitError={error}
+                aiRecommendation={aiResult?.recommendation ?? null}
+                aiConfidence={aiResult?.confidence_score ?? null}
                 aiPanel={
                   <AiAssessmentPanel
                     applicationId={applicationId}
@@ -506,7 +525,7 @@ export default function AffordabilityForm({
                 hardDeclines={hardDeclines}
                 effectiveRecommendation={effectiveRecommendation}
                 recommendationRationale={recommendationRationale}
-                onSubmit={submit}
+                onSubmit={record}
                 loading={loading}
                 error={error}
                 onBack={back}
