@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { LOAN_PURPOSE_VALUES } from '@/lib/constants/loan-purposes';
 import { ASSESSMENT_MODEL_MAX_LENGTH, ASSESSMENT_MODEL_PATTERN } from '@/lib/assessment/model';
+import { MAX_ACTIVE_PER_LENDER_MAX, MAX_ACTIVE_PER_LENDER_MIN } from '@/types/admin';
 
 // ---------------------------------------------------------------------------
 // Auth schemas
@@ -880,6 +881,17 @@ export const adminCreditAssessmentModelSchema = z.object({
 });
 
 export type AdminCreditAssessmentModelInput = z.infer<typeof adminCreditAssessmentModelSchema>;
+
+/** Body for PATCH /api/admin/lending — lender workload cap (F-ASS-004). */
+export const adminLendingSettingsSchema = z.object({
+  maxActiveApplicationsPerLender: z
+    .number()
+    .int()
+    .min(MAX_ACTIVE_PER_LENDER_MIN)
+    .max(MAX_ACTIVE_PER_LENDER_MAX),
+});
+
+export type AdminLendingSettingsInput = z.infer<typeof adminLendingSettingsSchema>;
 
 /** Body for POST /api/client-errors — browser-reported request failure. */
 export const clientErrorReportSchema = z.object({
