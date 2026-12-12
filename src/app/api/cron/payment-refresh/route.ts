@@ -4,6 +4,7 @@ import { auditLog, getClientIp } from '@/lib/utils/audit';
 import { runPaymentRefreshSweep } from '@/lib/qippay/refresh-sweep';
 import { runEarlyRepaymentSweep } from '@/lib/qippay/early-repayment-sweep';
 import { runConsentSweep } from '@/lib/qippay/consent-sweep';
+import { runDueInstalmentSweep } from '@/lib/qippay/due-instalment-sweep';
 import {
   getPaymentRefreshSettings,
   markPaymentRefreshRun,
@@ -137,10 +138,39 @@ export async function GET(request: NextRequest): Promise<Response> {
       errored: earlyRepayment.errored,
     };
 
+    // --- Hourly, ungated: confirm instalments that have fallen due. The
+    // gated daily sweep runs at midnight NZT, before that day's collections,
+    // so without this a deduction stays invisible for up to a day.
+    const dueInstalments = await runDueInstalmentSweep({ actor: CRON_ACTOR, ip });
+    if (dueInstalments.total > 0) {
+      await auditLog({
+        userId: CRON_ACTOR,
+        action: 'due_instalment_cron_sweep_completed',
+        targetId: 'paymentRefresh',
+        targetType: 'systemConfig',
+        outcome: dueInstalments.errored > 0 ? 'failure' : 'success',
+        ipAddress: ip,
+        changes: {
+          dateNzt,
+          hour,
+          total: dueInstalments.total,
+          processed: dueInstalments.processed,
+          changed: dueInstalments.changed,
+          errored: dueInstalments.errored,
+          applications: dueInstalments.applications,
+        },
+      });
+    }
+    const dueInstalmentSummary = {
+      total: dueInstalments.total,
+      changed: dueInstalments.changed,
+      errored: dueInstalments.errored,
+    };
+
     // --- Gating: enabled, right hour, not already run today ---
     if (!settings.enabled && !bypassGates) {
       return NextResponse.json({
-        data: { ran: false, reason: 'disabled', hour, dateNzt, consents: consentSummary, earlyRepayment: earlyRepaymentSummary },
+        data: { ran: false, reason: 'disabled', hour, dateNzt, consents: consentSummary, earlyRepayment: earlyRepaymentSummary, dueInstalments: dueInstalmentSummary },
       });
     }
     if (hour !== settings.refreshHourNzt && !bypassGates) {
@@ -153,12 +183,13 @@ export async function GET(request: NextRequest): Promise<Response> {
           dateNzt,
           consents: consentSummary,
           earlyRepayment: earlyRepaymentSummary,
+          dueInstalments: dueInstalmentSummary,
         },
       });
     }
     if (settings.lastRunDateNzt === dateNzt && !bypassGates) {
       return NextResponse.json({
-        data: { ran: false, reason: 'already_ran_today', dateNzt, consents: consentSummary, earlyRepayment: earlyRepaymentSummary },
+        data: { ran: false, reason: 'already_ran_today', dateNzt, consents: consentSummary, earlyRepayment: earlyRepaymentSummary, dueInstalments: dueInstalmentSummary },
       });
     }
 
@@ -183,6 +214,7 @@ export async function GET(request: NextRequest): Promise<Response> {
       inArrears: sweep.inArrears,
       consents: consentSummary,
       earlyRepayment: earlyRepaymentSummary,
+      dueInstalments: dueInstalmentSummary,
     };
 
     await auditLog({

@@ -10,6 +10,7 @@ export const SYSTEM_ERROR_AREAS = [
   'kyc_upload_delete',
   'kyc_submit',
   'application_document_upload',
+  'qippay_webhook',
   'other',
 ] as const;
 export type SystemErrorArea = (typeof SYSTEM_ERROR_AREAS)[number];
@@ -19,6 +20,7 @@ export const SYSTEM_ERROR_AREA_LABELS: Record<SystemErrorArea, string> = {
   kyc_upload_delete: 'KYC document removal',
   kyc_submit: 'KYC submission',
   application_document_upload: 'Application document upload',
+  qippay_webhook: 'Qippay webhook',
   other: 'Other',
 };
 

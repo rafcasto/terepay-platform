@@ -622,6 +622,30 @@ function mapOverallStatus(
   };
 }
 
+/**
+ * Instalments Qippay has collected over the WHOLE consent.
+ *
+ * `consent_overall_status` carries a `period_index` / `period_start` /
+ * `period_end`, i.e. it can describe only the current rolling period. Our
+ * instalments are due right at the end of their fortnight, so the period
+ * rolls over within hours of a collection — reading `count_complete` from
+ * that one object alone then reports 0 and the payment never shows as paid.
+ *
+ * Sum `count_complete` across every reported period and take the larger of
+ * that and the overall figure, so this is correct whether Qippay reports the
+ * overall block per-period or cumulatively.
+ */
+export function totalCountComplete(
+  detailed: Pick<SetPayDetailedStatus, 'consentOverallStatus' | 'periodStatus'>,
+): number {
+  const overall = detailed.consentOverallStatus?.countComplete ?? 0;
+  const byPeriod = detailed.periodStatus.reduce(
+    (acc, p) => acc + (Number.isFinite(p.countComplete) ? p.countComplete : 0),
+    0,
+  );
+  return Math.max(overall, byPeriod);
+}
+
 export type GetDetailedConsentStatusOptions = {
   /**
    * Stub mode only (ignored when live): the instalments we have lodged, so the
@@ -679,7 +703,9 @@ export async function getDetailedConsentStatus(
         }
       : null,
     consentOverallStatus: mapOverallStatus(data.consent_overall_status),
-    periodStatus: (data.period_status ?? []).map((p) => mapOverallStatus(p)!),
+    periodStatus: (data.period_status ?? [])
+      .map((p) => mapOverallStatus(p))
+      .filter((p): p is SetPayConsentOverallStatus => p !== null),
   };
 }
 
