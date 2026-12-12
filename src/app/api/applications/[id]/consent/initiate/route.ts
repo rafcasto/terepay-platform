@@ -152,10 +152,15 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         ...(testTimes ? { dueAt: testTimes[i].dueAt } : {}),
       }));
 
-      // Prefer the figures agreed at approval; fall back to this schedule when
-      // an older application predates them.
-      const perInstallmentCents = Math.round(
-        (fortnightlyPayment ?? schedule.fortnightlyPayment) * 100,
+      // Per-period limit must cover the LARGEST instalment actually lodged.
+      // The amortised final instalment can round a few cents above the
+      // regular one (e.g. $157.13 vs $157.11); a limit set to the regular
+      // figure makes Qippay reject it with "Consent max_amount value exceeded".
+      // Prefer the figure agreed at approval as a floor; older applications
+      // fall back to this schedule.
+      const perInstallmentCents = Math.max(
+        Math.round((fortnightlyPayment ?? schedule.fortnightlyPayment) * 100),
+        ...installments.map((i) => i.amountCents),
       );
       const totalAmountCents =
         typeof totalRepayment === 'number'
