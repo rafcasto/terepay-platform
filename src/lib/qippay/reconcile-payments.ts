@@ -1,8 +1,9 @@
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { auditLog } from '@/lib/utils/audit';
-import { getDetailedConsentStatus } from './setpay-client';
+import { getDetailedConsentStatus, totalCountComplete } from './setpay-client';
 import { sendConsentRevokedNotice } from '@/lib/loan/consent-revoked-notice';
+import { syncLoanRecord } from '@/lib/loan/loan-record';
 import type { PaymentConsent, ScheduledPayment } from '@/types/application';
 
 type OverallStatus = Awaited<
@@ -78,7 +79,7 @@ export async function reconcilePaymentStatus(params: {
     }));
 
   const detailed = await getDetailedConsentStatus(consent.mandateId, { stubLodged });
-  const countComplete = detailed.consentOverallStatus?.countComplete ?? 0;
+  const countComplete = totalCountComplete(detailed);
 
   const providerRevoked =
     detailed.providerStatus?.status?.toLowerCase() === 'revoked' ||
@@ -117,6 +118,10 @@ export async function reconcilePaymentStatus(params: {
 
   if (changed) {
     await appRef.update(updates);
+    // Keep the canonical loan record (portfolio + statements) in step, as the
+    // webhook path does — otherwise a poll-confirmed payment shows paid on the
+    // application but not on the loan.
+    await syncLoanRecord(applicationId);
   }
 
   // Revocation seen by the poll rather than the webhook: notify the borrower
@@ -146,6 +151,10 @@ export async function reconcilePaymentStatus(params: {
     changes: {
       mandateId: consent.mandateId,
       countComplete,
+      // Raw upstream figures, so a mismatch is diagnosable from the audit log.
+      overallCountComplete: detailed.consentOverallStatus?.countComplete ?? null,
+      overallPeriodIndex: detailed.consentOverallStatus?.periodIndex ?? null,
+      periodCountComplete: detailed.periodStatus.map((per) => per.countComplete),
       providerRevoked,
       ...(changed
         ? { reconciledCount: finalPayments.filter((p) => p.status === 'success').length }

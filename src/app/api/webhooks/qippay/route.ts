@@ -8,11 +8,12 @@ import {
   WEBHOOK_SIG_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
 } from '@/lib/qippay/verify-webhook';
-import { getDetailedConsentStatus } from '@/lib/qippay/setpay-client';
+import { getDetailedConsentStatus, totalCountComplete } from '@/lib/qippay/setpay-client';
 import { reconcileConsent } from '@/lib/qippay/reconcile-consent';
 import { syncLoanRecord } from '@/lib/loan/loan-record';
 import { isQippayEnabled } from '@/lib/qippay/feature';
 import { sendConsentRevokedNotice } from '@/lib/loan/consent-revoked-notice';
+import { recordSystemError } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,6 +56,10 @@ export async function POST(request: NextRequest) {
 
   // 4. If webhook receiver is disabled, acknowledge but do not process
   if (!config.webhookEnabled) {
+    // Never drop a payment event silently: with the receiver off, TerePay only
+    // learns about collections from the daily poll. Surface every dropped
+    // event in the audit trail and the admin Error Log so it is noticed.
+    await recordDroppedWebhook(rawBody);
     return NextResponse.json({ received: false, reason: 'webhook_disabled' });
   }
   // 4b. Qippay feature flag off → same soft-skip (200 so Qippay stops retrying).
@@ -139,6 +144,55 @@ export async function POST(request: NextRequest) {
 // Event handlers
 // ---------------------------------------------------------------------------
 
+/**
+ * Record a webhook that arrived while the receiver is disabled. Best-effort:
+ * never throws, and stores only the event name + mandate/application IDs.
+ */
+async function recordDroppedWebhook(rawBody: string): Promise<void> {
+  let event = 'unknown';
+  let epcId: string | null = null;
+  try {
+    const parsed = JSON.parse(rawBody) as Partial<QippayWebhookBody>;
+    if (typeof parsed.event === 'string') event = parsed.event.slice(0, 64);
+    if (typeof parsed.payload?.epcId === 'string') epcId = parsed.payload.epcId.slice(0, 64);
+  } catch {
+    // Non-JSON body — still worth recording that something was dropped.
+  }
+
+  let applicationId: string | null = null;
+  if (epcId) {
+    try {
+      const app = await findApplicationByMandateId(epcId);
+      applicationId = app?.ref.id ?? null;
+    } catch {
+      // Lookup is diagnostic only.
+    }
+  }
+
+  console.warn('[webhooks/qippay] Receiver disabled — event dropped', { event, epcId, applicationId });
+
+  await auditLog({
+    userId: 'system:qippay_webhook',
+    action: 'qippay_webhook_dropped_disabled',
+    targetId: applicationId ?? epcId ?? 'unknown',
+    targetType: 'application',
+    outcome: 'failure',
+    errorDetail: 'Qippay webhook receiver is disabled (Admin → Integrations → Qippay)',
+    changes: { event, epcId },
+  });
+
+  await recordSystemError({
+    source: 'server',
+    area: 'qippay_webhook',
+    code: 'WEBHOOK_DISABLED',
+    message: `Qippay "${event}" event dropped — webhook receiver is disabled`,
+    httpStatus: 200,
+    applicationId,
+    route: '/api/webhooks/qippay',
+    context: { event, epcId },
+  });
+}
+
 async function handleConsentOutcome(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) {
@@ -181,7 +235,7 @@ async function handlePaymentSuccess(epcId: string): Promise<void> {
 
   // Query Qippay for the real-time count_complete so we know which instalment settled
   const detailed = await getDetailedConsentStatus(epcId);
-  const countComplete = detailed.consentOverallStatus?.countComplete ?? 0;
+  const countComplete = totalCountComplete(detailed);
 
   if (countComplete === 0) {
     console.warn('[webhooks/qippay] payment.status.success but count_complete=0', { epcId });
