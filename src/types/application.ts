@@ -851,6 +851,12 @@ export interface LoanApplication {
 
   /** Qippay SetPay mandate gating disbursement. Created post-accept; mandate must be `active` before lender can disburse. */
   paymentConsent?: PaymentConsent;
+  /**
+   * Mandate ids of SetPay consents this application replaced with a newer one.
+   * Queried (array-contains) by the webhook receiver so an event for a
+   * replaced consent can be traced back to the loan.
+   */
+  supersededMandateIds?: string[];
 
   /**
    * Tracks the status of each fortnightly instalment scheduled via POST /v1/setpay.
