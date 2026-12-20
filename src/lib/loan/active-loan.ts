@@ -211,7 +211,14 @@ export function deriveLoanSummary(app: LoanSummarySource): ActiveLoanSummary {
   }
 
   const scheduleTotal = installments.reduce((acc, i) => acc + i.amount, 0);
-  const totalRepayable = round2(app.loanDetails?.totalRepayment ?? scheduleTotal);
+  // Cents waived on a final instalment lodged at the SetPay consent limit
+  // (see ScheduledPayment.writtenOffCents) — owed by no one, so they come off
+  // the balance rather than leaving a few cents that can never be collected.
+  const writtenOff = round2(scheduled.reduce((acc, p) => acc + (p.writtenOffCents ?? 0), 0) / 100);
+
+  // Instalment amounts are post-write-off, so add it back when the agreed
+  // total isn't stored.
+  const totalRepayable = round2(app.loanDetails?.totalRepayment ?? scheduleTotal + writtenOff);
 
   // Face value of every instalment marked paid. An early payoff marks the
   // instalments it clears as paid at face value so the schedule reads as
@@ -226,7 +233,9 @@ export function deriveLoanSummary(app: LoanSummarySource): ActiveLoanSummary {
     ? round2(paidFaceValue - settlement.instalmentsReplaced + settlement.amountPaid)
     : paidFaceValue;
 
-  const remainingBalance = settledEarly ? 0 : round2(Math.max(0, totalRepayable - paidFaceValue));
+  const remainingBalance = settledEarly
+    ? 0
+    : round2(Math.max(0, totalRepayable - paidFaceValue - writtenOff));
 
   // Arrears charges: owed while the loan is live; once settled early they were
   // either collected in the payoff (`arrearsCharges`) or never charged.
@@ -457,9 +466,14 @@ export function toPlainScheduledPayments(payments: ScheduledPayment[]): Schedule
     ...(p.qippayPaymentId ? { qippayPaymentId: p.qippayPaymentId } : {}),
     ...(p.failureReason ? { failureReason: p.failureReason } : {}),
     ...(p.scheduleAttempts !== undefined ? { scheduleAttempts: p.scheduleAttempts } : {}),
+    ...(p.collectionMissedOn ? { collectionMissedOn: p.collectionMissedOn } : {}),
+    ...(p.writtenOffCents
+      ? { writtenOffCents: p.writtenOffCents, originalAmountCents: p.originalAmountCents }
+      : {}),
     ...(p.manualRecord
       ? {
           manualRecord: {
+            ...(p.manualRecord.outsideQippay ? { outsideQippay: true } : {}),
             paidOn: p.manualRecord.paidOn,
             recordedBy: p.manualRecord.recordedBy,
             ...(p.manualRecord.reference ? { reference: p.manualRecord.reference } : {}),

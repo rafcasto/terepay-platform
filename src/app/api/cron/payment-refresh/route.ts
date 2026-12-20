@@ -142,7 +142,7 @@ export async function GET(request: NextRequest): Promise<Response> {
     // gated daily sweep runs at midnight NZT, before that day's collections,
     // so without this a deduction stays invisible for up to a day.
     const dueInstalments = await runDueInstalmentSweep({ actor: CRON_ACTOR, ip });
-    if (dueInstalments.total > 0) {
+    if (dueInstalments.total > 0 || dueInstalments.missed.length > 0) {
       await auditLog({
         userId: CRON_ACTOR,
         action: 'due_instalment_cron_sweep_completed',
@@ -158,6 +158,7 @@ export async function GET(request: NextRequest): Promise<Response> {
           changed: dueInstalments.changed,
           errored: dueInstalments.errored,
           applications: dueInstalments.applications,
+          missed: dueInstalments.missed,
         },
       });
     }
@@ -165,6 +166,7 @@ export async function GET(request: NextRequest): Promise<Response> {
       total: dueInstalments.total,
       changed: dueInstalments.changed,
       errored: dueInstalments.errored,
+      missed: dueInstalments.missed.length,
     };
 
     // --- Gating: enabled, right hour, not already run today ---

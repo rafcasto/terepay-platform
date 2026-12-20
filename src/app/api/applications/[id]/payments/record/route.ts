@@ -20,7 +20,10 @@ type RouteParams = { params: Promise<{ id: string }> };
  * the counter) against one instalment, or reverses a mistaken entry.
  * Available on any loan Qippay is not collecting (`loanCollectionMode` ===
  * 'manual') — including loans written before the Qippay flag was switched
- * on. On a Qippay-collected loan the bank's word is final and this returns 409.
+ * on. On a Qippay-collected loan the bank's word is final, except for an
+ * instalment Qippay did not collect (past due, still uncollected): the
+ * borrower pays directly and the payment is recorded `outsideQippay`.
+ * Anything else on a Qippay loan returns 409.
  *
  * Body: { installmentNumber, action: 'mark_paid' | 'mark_unpaid', paidOn?, reference? }
  */
