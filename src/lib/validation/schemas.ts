@@ -612,6 +612,15 @@ export const revertArrearsSchema = z.object({
   reason: z.string().trim().min(3, 'Give a short reason').max(300),
 });
 
+/** Lender cancels a SetPay mandate and moves the loan to manual collection. */
+export const switchToManualCollectionSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(10, 'Give a reason of at least 10 characters')
+    .max(500, 'Reason must be 500 characters or fewer'),
+});
+
 export const recordManualPaymentSchema = z
   .object({
     installmentNumber: z.number().int().min(1).max(60),

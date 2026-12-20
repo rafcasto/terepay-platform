@@ -12,6 +12,8 @@ type Props = {
   scheduledPayments: ScheduledPayment[];
   /** Only the assigned lender may record repayments. */
   canRecord: boolean;
+  /** Set when this loan was collected by Qippay until the lender cancelled the authority. */
+  manualSwitch?: { on: string; byName?: string; reason: string };
 };
 
 const fmtNzd = (cents: number) =>
@@ -68,6 +70,7 @@ export default function ManualPaymentsPanel({
   applicationId,
   scheduledPayments: initial,
   canRecord,
+  manualSwitch,
 }: Props) {
   const router = useRouter();
   const [payments, setPayments] = useState<ScheduledPayment[]>(initial);
@@ -171,10 +174,19 @@ export default function ManualPaymentsPanel({
         <ConsolePill tone="info">Recorded manually</ConsolePill>
       </div>
 
-      <p className="mb-4 rounded-[var(--radius-md)] border border-[var(--info-700)]/20 bg-[var(--info-50)] px-3 py-2 text-xs text-[var(--info-700)]">
-        This loan is not collected through Qippay. Mark each instalment as paid once the
-        borrower&apos;s payment has arrived in the TerePay account.
-      </p>
+      {manualSwitch ? (
+        <p className="mb-4 rounded-[var(--radius-md)] border border-[var(--info-700)]/20 bg-[var(--info-50)] px-3 py-2 text-xs text-[var(--info-700)]">
+          Bank collection through Qippay was cancelled on {fmtYmd(manualSwitch.on)}
+          {manualSwitch.byName ? ` by ${manualSwitch.byName}` : ''} — &ldquo;{manualSwitch.reason}
+          &rdquo;. Nothing further will be collected automatically. Mark each instalment as paid
+          once the borrower&apos;s payment has arrived in the TerePay account.
+        </p>
+      ) : (
+        <p className="mb-4 rounded-[var(--radius-md)] border border-[var(--info-700)]/20 bg-[var(--info-50)] px-3 py-2 text-xs text-[var(--info-700)]">
+          This loan is not collected through Qippay. Mark each instalment as paid once the
+          borrower&apos;s payment has arrived in the TerePay account.
+        </p>
+      )}
 
       {error && <p className="mb-3 text-xs text-[var(--danger-700)]">{error}</p>}
       {notice && <p className="mb-3 text-xs text-[var(--success-700)]">{notice}</p>}

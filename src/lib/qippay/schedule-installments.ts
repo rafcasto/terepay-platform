@@ -388,6 +388,10 @@ export async function scheduleInstallments(opts: {
           : {}),
         status: 'scheduled',
         qippayPaymentId: scheduled.paymentId,
+        // The id Qippay's per-instalment status and cancel endpoints take.
+        ...(scheduled.enduringPaymentId
+          ? { qippayEnduringPaymentId: scheduled.enduringPaymentId }
+          : {}),
         scheduledAt: Timestamp.now(),
         lastAttemptAt: Timestamp.now(),
         scheduleAttempts: (p.scheduleAttempts ?? 0) + 1,

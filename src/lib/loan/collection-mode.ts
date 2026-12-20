@@ -11,6 +11,10 @@ import type { LoanApplication, PaymentConsent, ScheduledPayment } from '@/types/
  *     Qippay (webhooks / reconciliation) owns the instalment state.
  *   - `manual` — everything else. The lender records repayments from the
  *     application page and the schedule was written from the approved figures.
+ *     This includes a Qippay loan whose mandate the lender cancelled to
+ *     collect by hand (`cancelledReason: 'switched_to_manual'`): its lodged
+ *     instalments keep their Qippay ids for the record, but nothing at Qippay
+ *     can collect them any more.
  */
 export type LoanCollectionMode = 'qippay' | 'manual';
 
@@ -19,6 +23,7 @@ export function loanCollectionMode(
 ): LoanCollectionMode {
   const consent = app.paymentConsent as PaymentConsent | undefined;
   if (consent?.status === 'active') return 'qippay';
+  if (isSwitchedToManual(app)) return 'manual';
 
   const payments = Array.isArray(app.scheduledPayments)
     ? (app.scheduledPayments as ScheduledPayment[])
@@ -26,6 +31,15 @@ export function loanCollectionMode(
   if (payments.some((p) => Boolean(p.qippayPaymentId))) return 'qippay';
 
   return 'manual';
+}
+
+/** `cancelledReason` written when the lender moves a Qippay loan to manual collection. */
+export const SWITCHED_TO_MANUAL = 'switched_to_manual';
+
+/** True when the lender cancelled this loan's SetPay mandate to collect by hand. */
+export function isSwitchedToManual(app: Pick<LoanApplication, 'paymentConsent'>): boolean {
+  const consent = app.paymentConsent as PaymentConsent | undefined;
+  return consent?.status === 'cancelled' && consent.cancelledReason === SWITCHED_TO_MANUAL;
 }
 
 /** True when Qippay owns this loan's instalment state. */
