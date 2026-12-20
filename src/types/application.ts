@@ -83,8 +83,19 @@ export interface PaymentConsent {
   lastStatusFromProvider?: string;
   expiresAt?: Timestamp;
   failureReason?: string;
-  /** Why the mandate was cancelled, e.g. 'settled_early' after an early payoff. */
+  /**
+   * Why the mandate was cancelled, e.g. 'settled_early' after an early payoff
+   * or 'switched_to_manual' when the lender cancelled it to collect by hand.
+   */
   cancelledReason?: string;
+  /** Set when the lender cancelled the mandate and moved the loan to manual collection. */
+  manualSwitch?: {
+    switchedBy: string;
+    switchedByName?: string;
+    switchedAt: Timestamp;
+    /** The lender's written reason (required). */
+    reason: string;
+  };
   attempts: PaymentConsentAttempt[];
 }
 
@@ -114,6 +125,14 @@ export interface ScheduledPayment {
    * earlier lodgement attempt failed on our side but was accepted by Qippay.
    */
   qippayPaymentId?: string;
+  /**
+   * epU_/epy_... — the SetPay instance id returned by POST /v1/setpay. This is
+   * the id Qippay's per-instalment endpoints take (GET /v1/setpay/{id},
+   * POST /v1/setpay/cancel). Absent on instalments lodged before it was stored.
+   */
+  qippayEnduringPaymentId?: string;
+  /** Last per-instalment status read from GET /v1/setpay/{id}. */
+  qippayInstalment?: QippayInstalmentSnapshot;
   status: ScheduledPaymentStatus;
   scheduledAt?: Timestamp;          // when we called POST /v1/setpay
   completedAt?: Timestamp;          // when payment.status.success confirmed
@@ -144,6 +163,28 @@ export interface ScheduledPayment {
   originalAmountCents?: number;
   /** Cents waived on this instalment (see `originalAmountCents`). */
   writtenOffCents?: number;
+}
+
+/**
+ * What Qippay last reported for one lodged instalment (GET /v1/setpay/{id}).
+ * Plain strings only, so it serialises to Client Components as-is.
+ */
+export interface QippayInstalmentSnapshot {
+  /** Qippay's master status for the instalment, as sent (e.g. `Retry`, `success`). */
+  status: string;
+  /** Number of collection attempts Qippay has made. */
+  attemptCount: number;
+  /** Bank-side status of the latest attempt (e.g. `Rejected`, `Executing`). */
+  lastAttemptStatus?: string;
+  /** ISO datetime the latest attempt was last updated. */
+  lastAttemptAt?: string;
+  /**
+   * True when the latest attempt has sat in an interim state for over a day —
+   * Qippay's retry process has stalled and needs chasing.
+   */
+  stalled?: boolean;
+  /** ISO datetime we read this from Qippay. */
+  checkedAt: string;
 }
 
 /**

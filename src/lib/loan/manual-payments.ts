@@ -260,7 +260,7 @@ export async function recordManualPayment(
     // collected-count mapping skips it. Loans written without a mandate stay
     // editable by hand even after the Qippay flag is switched on.
     const qippayLoan = isQippayManagedLoan(app);
-    if (qippayLoan || current.qippayPaymentId) {
+    if (qippayLoan) {
       const allowed =
         action === 'mark_paid'
           ? isMissedQippayInstalment(current, nzToday())
@@ -309,7 +309,11 @@ export async function recordManualPayment(
       void _c;
       void _m;
       // Back to where it was: still lodged with Qippay, or never lodged.
-      payments[idx] = { ...rest, status: current.qippayPaymentId ? 'scheduled' : 'pending' };
+      // (A loan switched to manual collection has nothing lodged any more.)
+      payments[idx] = {
+        ...rest,
+        status: qippayLoan && current.qippayPaymentId ? 'scheduled' : 'pending',
+      };
     }
 
     const summary = deriveLoanSummary({ ...app, scheduledPayments: payments });

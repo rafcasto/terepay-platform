@@ -464,6 +464,8 @@ export function toPlainScheduledPayments(payments: ScheduledPayment[]): Schedule
     status: p.status,
     retryCount: p.retryCount,
     ...(p.qippayPaymentId ? { qippayPaymentId: p.qippayPaymentId } : {}),
+    ...(p.qippayEnduringPaymentId ? { qippayEnduringPaymentId: p.qippayEnduringPaymentId } : {}),
+    ...(p.qippayInstalment ? { qippayInstalment: { ...p.qippayInstalment } } : {}),
     ...(p.failureReason ? { failureReason: p.failureReason } : {}),
     ...(p.scheduleAttempts !== undefined ? { scheduleAttempts: p.scheduleAttempts } : {}),
     ...(p.collectionMissedOn ? { collectionMissedOn: p.collectionMissedOn } : {}),

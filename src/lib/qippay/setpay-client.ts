@@ -531,6 +531,79 @@ export async function schedulePayment(
   };
 }
 
+// --- Single instalment status ----------------------------------------------
+// GET /v1/setpay/{id} (confirmed by Qippay support, Dec 2026 — docs pending).
+// `id` is the `epU_`/`epy_` id from the POST /v1/setpay response, NOT the
+// `pmt_` payment id. The consent status endpoint only reports counts, where a
+// rejected, a stalled and a not-yet-attempted instalment all read as
+// "0 complete"; this is the only place the attempt history is visible.
+
+export type SetPayInstalmentAttempt = {
+  id: string;
+  status: string;
+  updatedAt: string | null;
+  scheduledFor: string | null;
+};
+
+export type SetPayInstalmentStatus = {
+  id: string;
+  /** Master status of the instalment (observed: `success`, `Retry`). */
+  status: string;
+  attempts: SetPayInstalmentAttempt[];
+};
+
+type InstalmentStatusResponse = {
+  id?: string;
+  status?: string;
+  attempts?: Array<{
+    id?: string;
+    status?: string;
+    updated_at?: string;
+    scheduled_for?: string;
+  }>;
+};
+
+/**
+ * Read one lodged instalment from Qippay. Returns null in stub mode (the stub
+ * simulates collection through the consent status instead).
+ */
+export async function getScheduledPayment(epId: string): Promise<SetPayInstalmentStatus | null> {
+  const env = readEnv();
+  if (env.mode === 'stub') return null;
+
+  const data = await qippayFetch<InstalmentStatusResponse>(
+    `/v1/setpay/${encodeURIComponent(epId)}`,
+    { method: 'GET' },
+  );
+  return {
+    id: data.id ?? epId,
+    status: typeof data.status === 'string' ? data.status : 'unknown',
+    attempts: (Array.isArray(data.attempts) ? data.attempts : []).map((a) => ({
+      id: a.id ?? '',
+      status: typeof a.status === 'string' ? a.status : 'unknown',
+      updatedAt: a.updated_at ?? null,
+      scheduledFor: a.scheduled_for ?? null,
+    })),
+  };
+}
+
+export type InstalmentOutcome = 'collected' | 'retrying' | 'failed' | 'in_flight' | 'unknown';
+
+/** Interpret Qippay's master status for a single instalment. */
+export function normaliseInstalmentStatus(raw: string | null | undefined): InstalmentOutcome {
+  const s = (raw ?? '').toLowerCase().replace(/[\s_-]+/g, '');
+  if (!s) return 'unknown';
+  if (s === 'success' || s === 'succeeded' || s === 'completed' || s === 'complete') {
+    return 'collected';
+  }
+  if (s === 'retry' || s === 'retrying') return 'retrying';
+  if (s === 'failed' || s === 'failure') return 'failed';
+  if (s === 'scheduled' || s === 'pending' || s === 'executing' || s === 'processing') {
+    return 'in_flight';
+  }
+  return 'unknown';
+}
+
 // Normalise an NZ phone string into Qippay's required +[cc]-[digits] format.
 // Accepts common shapes ("021 123 4567", "+64 21 123 4567", "+64-21-123-4567").
 export function normaliseNzPhoneForQippay(input: string): string {

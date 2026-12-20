@@ -18,7 +18,7 @@ import { isQippayEnabled } from '@/lib/qippay/feature';
 import { isArrearsAutoEnabled } from '@/lib/loan/arrears-feature';
 import { deriveLoanSummary, toPlainScheduledPayments } from '@/lib/loan/active-loan';
 import { buildManualSchedule, nzToday } from '@/lib/loan/manual-payments';
-import { loanCollectionMode } from '@/lib/loan/collection-mode';
+import { isSwitchedToManual, loanCollectionMode } from '@/lib/loan/collection-mode';
 import { summariseArrearsCharges } from '@/lib/loan/arrears-charges';
 import { DOCUMENT_TYPE_LABELS, fulfilRequest, catalogueItem } from '@/lib/loan/document-requests';
 import {
@@ -839,6 +839,25 @@ export default async function LenderApplicationDetailPage({
     payments: {
       show: PAYMENT_STATUSES.has(status),
       mode: qippayOn ? loanCollectionMode(app) : 'manual',
+      canSwitchToManual:
+        qippayOn &&
+        isAssigned &&
+        (status === 'disbursed' || status === 'active') &&
+        Boolean(app.paymentConsent?.mandateId) &&
+        (app.paymentConsent?.status === 'active' || app.paymentConsent?.status === 'cancelled') &&
+        !isSwitchedToManual(app),
+      manualSwitch:
+        isSwitchedToManual(app) && app.paymentConsent?.manualSwitch
+          ? {
+              on: app.paymentConsent.manualSwitch.switchedAt
+                .toDate()
+                .toLocaleDateString('en-CA', { timeZone: 'Pacific/Auckland' }),
+              ...(app.paymentConsent.manualSwitch.switchedByName
+                ? { byName: app.paymentConsent.manualSwitch.switchedByName }
+                : {}),
+              reason: app.paymentConsent.manualSwitch.reason,
+            }
+          : null,
       arrearsAutoEnabled: arrearsAuto,
       canAssessArrears: isAssigned && (status === 'disbursed' || status === 'active'),
       scheduled: toPlainScheduledPayments((app.scheduledPayments ?? []) as ScheduledPayment[]),
