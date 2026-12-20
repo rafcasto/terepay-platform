@@ -418,6 +418,7 @@ function OverviewTab({ data, onSelect }: { data: ReviewData; onSelect: (tab: Tab
           applicationId={data.applicationId}
           scheduledPayments={data.payments.scheduled}
           settledEarlyInstalments={data.payments.settlement?.instalmentsCleared ?? []}
+          canRecord={data.isAssigned}
         />
       )}
 

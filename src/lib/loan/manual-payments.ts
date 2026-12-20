@@ -203,6 +203,20 @@ export type RecordManualPaymentResult = {
  * paid closes the loan (`closed_repaid`); reversing a payment on a closed loan
  * reopens it as `active`. The canonical `loans` record is re-synced after.
  */
+/**
+ * True when Qippay did not collect this instalment and a payment made outside
+ * Qippay may be recorded against it: it is past due (by NZ date) and still
+ * uncollected — lodged but never confirmed, reported failed, or never lodged.
+ */
+export function isMissedQippayInstalment(
+  p: Pick<ScheduledPayment, 'status' | 'dueDate' | 'dueAt'>,
+  today: string,
+): boolean {
+  if (p.status === 'success' || p.status === 'cancelled') return false;
+  if (p.dueAt) return Date.parse(p.dueAt) < Date.now();
+  return p.dueDate < today;
+}
+
 export async function recordManualPayment(
   input: RecordManualPaymentInput,
 ): Promise<RecordManualPaymentResult> {
@@ -232,17 +246,6 @@ export async function recordManualPayment(
       );
     }
 
-    // Qippay owns the instalment state on loans it collects — the bank's word
-    // is final there. Loans written without a mandate stay editable by hand
-    // even after the Qippay flag is switched on.
-    if (isQippayManagedLoan(app)) {
-      throw new AppError(
-        'CONFLICT',
-        409,
-        'Repayments on this loan are collected by Qippay and cannot be recorded manually',
-      );
-    }
-
     const payments: ScheduledPayment[] = Array.isArray(app.scheduledPayments)
       ? [...(app.scheduledPayments as ScheduledPayment[])]
       : [];
@@ -250,13 +253,27 @@ export async function recordManualPayment(
     if (idx === -1) throw new AppError('NOT_FOUND', 404, 'Instalment not found');
     const current = payments[idx];
 
-    // Never overwrite something Qippay actually collected or has in flight.
-    if (current.qippayPaymentId) {
-      throw new AppError(
-        'CONFLICT',
-        409,
-        'This instalment is managed by Qippay and cannot be recorded manually',
-      );
+    // Qippay owns the instalment state on loans it collects — the bank's word
+    // is final there. The one exception is an instalment Qippay did NOT
+    // collect (missed or failed, now past due): the borrower pays TerePay
+    // directly and the lender records it, flagged `outsideQippay` so the
+    // collected-count mapping skips it. Loans written without a mandate stay
+    // editable by hand even after the Qippay flag is switched on.
+    const qippayLoan = isQippayManagedLoan(app);
+    if (qippayLoan || current.qippayPaymentId) {
+      const allowed =
+        action === 'mark_paid'
+          ? isMissedQippayInstalment(current, nzToday())
+          : Boolean(current.manualRecord?.outsideQippay);
+      if (!allowed) {
+        throw new AppError(
+          'CONFLICT',
+          409,
+          action === 'mark_paid'
+            ? 'This instalment is collected by Qippay. A payment can only be recorded once its due date has passed without a collection.'
+            : 'Only a payment recorded by hand can be reversed',
+        );
+      }
     }
 
     if (action === 'mark_paid') {
@@ -264,6 +281,7 @@ export async function recordManualPayment(
         throw new AppError('CONFLICT', 409, 'This instalment is already marked paid');
       }
       const record: ManualPaymentRecord = {
+        ...(qippayLoan || current.qippayPaymentId ? { outsideQippay: true } : {}),
         paidOn: paidOn!,
         recordedBy: actor.uid,
         recordedAt: Timestamp.now(),
@@ -290,7 +308,8 @@ export async function recordManualPayment(
       const { completedAt: _c, manualRecord: _m, ...rest } = current;
       void _c;
       void _m;
-      payments[idx] = { ...rest, status: 'pending' };
+      // Back to where it was: still lodged with Qippay, or never lodged.
+      payments[idx] = { ...rest, status: current.qippayPaymentId ? 'scheduled' : 'pending' };
     }
 
     const summary = deriveLoanSummary({ ...app, scheduledPayments: payments });
@@ -322,6 +341,8 @@ export async function recordManualPayment(
       paidCount,
       totalCount: payments.length,
       amountCents: current.amountCents,
+      outsideQippay: Boolean(qippayLoan || current.qippayPaymentId),
+      qippayPaymentId: current.qippayPaymentId ?? null,
     };
   });
 
@@ -339,6 +360,9 @@ export async function recordManualPayment(
       ...(reference ? { reference } : {}),
       paidCount: result.paidCount,
       totalCount: result.totalCount,
+      ...(result.outsideQippay
+        ? { outsideQippay: true, qippayPaymentId: result.qippayPaymentId }
+        : {}),
       ...(result.status !== result.previousStatus
         ? { statusFrom: result.previousStatus, statusTo: result.status }
         : {}),

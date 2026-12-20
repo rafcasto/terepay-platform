@@ -2,6 +2,8 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { auditLog } from '@/lib/utils/audit';
 import { getDetailedConsentStatus, totalCountComplete } from './setpay-client';
+import { collectedInstalments } from './collection-mapping';
+import { nzToday } from './schedule-installments';
 import { sendConsentRevokedNotice } from '@/lib/loan/consent-revoked-notice';
 import { syncLoanRecord } from '@/lib/loan/loan-record';
 import type { PaymentConsent, ScheduledPayment } from '@/types/application';
@@ -72,7 +74,11 @@ export async function reconcilePaymentStatus(params: {
   // Lodged instalments, passed through so stub mode can simulate collection
   // once each scheduled time passes (no effect in live mode).
   const stubLodged = storedPayments
-    .filter((p) => p.status === 'scheduled' || p.status === 'retrying' || p.status === 'success')
+    .filter(
+      (p) =>
+        !p.manualRecord &&
+        (p.status === 'scheduled' || p.status === 'retrying' || p.status === 'success'),
+    )
     .map((p) => ({
       scheduledFor: p.dueAt ?? `${p.dueDate}T00:00:00.000Z`,
       amountCents: p.amountCents,
@@ -85,39 +91,56 @@ export async function reconcilePaymentStatus(params: {
     detailed.providerStatus?.status?.toLowerCase() === 'revoked' ||
     detailed.status?.toLowerCase() === 'revoked';
 
-  let changed = false;
-  const updates: Record<string, unknown> = {
-    'timeline.updatedAt': FieldValue.serverTimestamp(),
-  };
+  const today = nzToday();
+  const consentWasActive = consent.status === 'active';
 
-  if (storedPayments.length > 0) {
-    const reconciled = storedPayments.map((p) => {
-      if (p.status === 'success') return p; // already terminal
-      if (providerRevoked && (p.status === 'pending' || p.status === 'scheduled' || p.status === 'retrying')) {
-        changed = true;
-        return { ...p, status: 'cancelled' as const };
-      }
-      if (p.installmentNumber <= countComplete && (p.status === 'scheduled' || p.status === 'retrying')) {
-        changed = true;
-        // Timestamp.now(), not FieldValue.serverTimestamp() — sentinels are
-        // rejected inside array elements by Firestore.
-        return { ...p, status: 'success' as const, completedAt: Timestamp.now() };
-      }
-      return p;
-    });
-    if (changed) {
-      updates.scheduledPayments = reconciled;
+  // Read-modify-write in a transaction: the lender can record a missed
+  // instalment by hand on this loan while a sweep is reconciling it.
+  const changed = await adminDb.runTransaction(async (tx) => {
+    const snap = await tx.get(appRef);
+    if (!snap.exists) return false;
+    const data = snap.data()!;
+    const current: ScheduledPayment[] = Array.isArray(data.scheduledPayments)
+      ? (data.scheduledPayments as ScheduledPayment[])
+      : [];
+
+    let dirty = false;
+    const updates: Record<string, unknown> = {
+      'timeline.updatedAt': FieldValue.serverTimestamp(),
+    };
+
+    if (current.length > 0) {
+      const collected = providerRevoked
+        ? new Set<number>()
+        : collectedInstalments(current, detailed, today);
+      const reconciled = current.map((p) => {
+        if (p.status === 'success') return p; // already terminal
+        if (providerRevoked && (p.status === 'pending' || p.status === 'scheduled' || p.status === 'retrying')) {
+          dirty = true;
+          return { ...p, status: 'cancelled' as const };
+        }
+        if (collected.has(p.installmentNumber)) {
+          dirty = true;
+          // Timestamp.now(), not FieldValue.serverTimestamp() — sentinels are
+          // rejected inside array elements by Firestore.
+          return { ...p, status: 'success' as const, completedAt: Timestamp.now() };
+        }
+        return p;
+      });
+      if (dirty) updates.scheduledPayments = reconciled;
     }
-  }
 
-  if (providerRevoked && consent.status === 'active') {
-    changed = true;
-    updates['paymentConsent.status'] = 'cancelled';
-    updates['paymentConsent.failureReason'] = 'revoked_by_customer';
-  }
+    if (providerRevoked && data.paymentConsent?.status === 'active') {
+      dirty = true;
+      updates['paymentConsent.status'] = 'cancelled';
+      updates['paymentConsent.failureReason'] = 'revoked_by_customer';
+    }
+
+    if (dirty) tx.update(appRef, updates);
+    return dirty;
+  });
 
   if (changed) {
-    await appRef.update(updates);
     // Keep the canonical loan record (portfolio + statements) in step, as the
     // webhook path does — otherwise a poll-confirmed payment shows paid on the
     // application but not on the loan.
@@ -126,7 +149,7 @@ export async function reconcilePaymentStatus(params: {
 
   // Revocation seen by the poll rather than the webhook: notify the borrower
   // once (same de-dupe key as the webhook path).
-  if (providerRevoked && consent.status === 'active') {
+  if (providerRevoked && consentWasActive) {
     await sendConsentRevokedNotice({
       applicationId,
       mandateId: consent.mandateId,
@@ -155,6 +178,7 @@ export async function reconcilePaymentStatus(params: {
       overallCountComplete: detailed.consentOverallStatus?.countComplete ?? null,
       overallPeriodIndex: detailed.consentOverallStatus?.periodIndex ?? null,
       periodCountComplete: detailed.periodStatus.map((per) => per.countComplete),
+      periodBounds: detailed.periodStatus.map((per) => [per.periodStart, per.periodEnd]),
       providerRevoked,
       ...(changed
         ? { reconciledCount: finalPayments.filter((p) => p.status === 'success').length }
