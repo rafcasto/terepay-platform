@@ -6,7 +6,10 @@ import { AppError, errorResponse, internalError } from '@/lib/utils/api-error';
 import { checkRateLimit, paymentLimiter } from '@/lib/rate-limit/limiter';
 import { auditLog, getClientIp } from '@/lib/utils/audit';
 import {
+  cancelEnduring,
   createMandate,
+  getMandateStatus,
+  normaliseStatus,
   getBeneficiaryId,
   getReturnBaseUrl,
   listProviders,
@@ -18,6 +21,8 @@ import {
   getSetPayTestSettings,
 } from '@/lib/admin/setpay-test-settings';
 import { assertQippayEnabled } from '@/lib/qippay/feature';
+import { consentWindow } from '@/lib/qippay/consent-window';
+import { recordSystemError } from '@/lib/errors/system-errors';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,6 +33,79 @@ const REINITIABLE: ReadonlySet<PaymentConsent['status']> = new Set([
   'expired',
   'cancelled',
 ]);
+
+/** SetPay consents are created `Fortnightly`: one instalment per 14-day period. */
+const FORTNIGHT_DAYS = 14;
+
+/**
+ * Cancel a consent at Qippay that this application will never use — one a
+ * newer consent replaced, or a duplicate created by a concurrent request.
+ *
+ * Left alone, such a consent can still be authorised in the borrower's banking
+ * app: a live bank authority that no loan points at. Best-effort and never
+ * throws (the applicant's flow must not fail over housekeeping), but a consent
+ * that could not be cancelled AND is authorised goes to the admin Error Log,
+ * because someone has to cancel it by hand.
+ */
+async function retireMandate(opts: {
+  applicationId: string;
+  mandateId: string;
+  why: 'superseded' | 'duplicate';
+  actor: string;
+  ip: string;
+}): Promise<void> {
+  const { applicationId, mandateId, why, actor, ip } = opts;
+  try {
+    const res = await cancelEnduring(mandateId);
+    await auditLog({
+      userId: actor,
+      action: `payment_consent_${why}_cancelled`,
+      targetId: applicationId,
+      targetType: 'application',
+      outcome: 'success',
+      ipAddress: ip,
+      changes: { mandateId, providerStatus: res.status },
+    });
+    return;
+  } catch (err) {
+    // Qippay refuses to cancel a consent that already expired or failed —
+    // harmless. What matters is whether it is still usable.
+    let upstream: string | null = null;
+    try {
+      upstream = (await getMandateStatus(mandateId, { stubHint: 'failure' })).status;
+    } catch {
+      // Unknown — treated as possibly live below.
+    }
+    const state = upstream === null ? null : normaliseStatus(upstream);
+    const dead = state === 'failed' || state === 'expired' || state === 'cancelled';
+
+    await auditLog({
+      userId: actor,
+      action: `payment_consent_${why}_cancel_failed`,
+      targetId: applicationId,
+      targetType: 'application',
+      outcome: dead ? 'success' : 'failure',
+      ipAddress: ip,
+      errorDetail: err instanceof Error ? err.message : String(err),
+      changes: { mandateId, providerStatus: upstream },
+    });
+
+    if (!dead) {
+      await recordSystemError({
+        source: 'server',
+        area: 'qippay_consent',
+        code: 'ORPHAN_CONSENT',
+        message:
+          state === 'active'
+            ? 'A replaced SetPay consent is authorised at Qippay and could not be cancelled — cancel it with Qippay'
+            : 'A replaced SetPay consent could not be cancelled at Qippay and may still be authorised',
+        applicationId,
+        route: '/api/applications/[id]/consent/initiate',
+        context: { mandateId, why, providerStatus: upstream },
+      });
+    }
+  }
+}
 
 /**
  * POST /api/applications/[id]/consent/initiate
@@ -67,69 +145,67 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const successUrl = `${returnBaseUrl}/applicant/applications/${id}/consent/return?outcome=success`;
     const failureUrl = `${returnBaseUrl}/applicant/applications/${id}/consent/return?outcome=failure`;
 
-    const result = await adminDb.runTransaction(async (tx) => {
-      const appSnap = await tx.get(appRef);
-      if (!appSnap.exists) {
-        throw new AppError('NOT_FOUND', 404, 'Application not found');
-      }
-      const app = appSnap.data()!;
+    // ---- 1. Read and decide (no writes, no Qippay call) ---------------------
+    const appSnap = await appRef.get();
+    if (!appSnap.exists) {
+      throw new AppError('NOT_FOUND', 404, 'Application not found');
+    }
+    const app = appSnap.data()!;
 
-      if (app.applicantId !== auth.uid) {
-        throw new AppError('FORBIDDEN', 403, 'You do not have access to this application');
-      }
+    if (app.applicantId !== auth.uid) {
+      throw new AppError('FORBIDDEN', 403, 'You do not have access to this application');
+    }
 
-      if (app.status !== 'awaiting_payment_consent') {
-        throw new AppError(
-          'BAD_REQUEST',
-          400,
-          `Cannot start payment consent from status: ${app.status}`,
-        );
-      }
+    if (app.status !== 'awaiting_payment_consent') {
+      throw new AppError(
+        'BAD_REQUEST',
+        400,
+        `Cannot start payment consent from status: ${app.status}`,
+      );
+    }
 
-      const phoneHint: string | undefined = app.personalInfo?.phone;
-      const existing = app.paymentConsent as PaymentConsent | undefined;
+    const phoneHint: string | undefined = app.personalInfo?.phone;
+    const existing = app.paymentConsent as PaymentConsent | undefined;
 
-      // Already-active mandate: nothing to do, return what we have.
-      if (existing?.status === 'active') {
-        return {
-          mandateId: existing.mandateId,
-          alreadyActive: true as const,
-          phoneHint,
-          totalAmountCents: existing.scheduleSummary?.totalAmountCents,
-          installments: existing.scheduleSummary?.installments ?? [],
-        };
-      }
+    /** Response for a mandate that is already on the application. */
+    const fromStored = (consent: PaymentConsent) => ({
+      mandateId: consent.mandateId,
+      alreadyActive: consent.status === 'active',
+      reused: consent.status !== 'active',
+      phoneHint,
+      totalAmountCents: consent.scheduleSummary?.totalAmountCents,
+      installments: consent.scheduleSummary?.installments ?? [],
+    });
 
-      // In-flight (non-terminal) mandate: reuse rather than create a duplicate
-      // SetPay consent. Caller will collect bank + phone and call /consent/approve.
-      if (
-        existing &&
-        existing.status !== 'not_started' &&
-        !REINITIABLE.has(existing.status)
-      ) {
-        return {
-          mandateId: existing.mandateId,
-          alreadyActive: false as const,
-          reused: true as const,
-          phoneHint,
-          totalAmountCents: existing.scheduleSummary?.totalAmountCents,
-          installments: existing.scheduleSummary?.installments ?? [],
-        };
-      }
+    /** True when the stored consent must be used as-is rather than replaced. */
+    const mustReuse = (consent: PaymentConsent | undefined): boolean =>
+      consent !== undefined &&
+      (consent.status === 'active' ||
+        (consent.status !== 'not_started' && !REINITIABLE.has(consent.status)));
 
+    let result: {
+      mandateId: string;
+      alreadyActive: boolean;
+      reused: boolean;
+      phoneHint: string | undefined;
+      totalAmountCents: number | undefined;
+      installments: PaymentConsent['scheduleSummary']['installments'];
+    };
+
+    if (existing && mustReuse(existing)) {
+      // Already-active mandate, or one still in flight: never create a
+      // duplicate SetPay consent. The caller collects bank + phone and calls
+      // /consent/approve.
+      result = fromStored(existing);
+    } else {
       // Build the schedule from already-computed loan details where present.
       const approvedAmount: number | undefined = app.loanDetails?.approvedAmount;
       const applicationFee: number = app.loanDetails?.applicationFee ?? 0;
-      const fortnightlyPayment: number | undefined =
-        app.loanDetails?.fortnightlyPayment;
+      const fortnightlyPayment: number | undefined = app.loanDetails?.fortnightlyPayment;
       const totalRepayment: number | undefined = app.loanDetails?.totalRepayment;
 
       if (typeof approvedAmount !== 'number') {
-        throw new AppError(
-          'BAD_REQUEST',
-          400,
-          'Application is missing an approved amount',
-        );
+        throw new AppError('BAD_REQUEST', 400, 'Application is missing an approved amount');
       }
 
       // TerePay product is 4 × fortnightly on a reducing balance, so the final
@@ -167,14 +243,30 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           ? Math.round(totalRepayment * 100)
           : installments.reduce((acc, i) => acc + i.amountCents, 0);
 
-      // SetPay consent window covers the full repayment schedule with a
-      // small safety buffer past the last installment in case of retries.
-      // Test cadence: a 7-day window so the lender has time to disburse.
-      const fromDateTime = today.toISOString();
-      const lastDue = new Date(today);
-      lastDue.setDate(today.getDate() + (testCadence ? 7 : 14 * installmentCount + 7));
-      const toDateTime = lastDue.toISOString();
+      // Consent window. Real schedules open on the first instalment's due
+      // date so each fortnightly period holds exactly one instalment at its
+      // start and gets the whole period for bank retries (see consentWindow).
+      // Test cadence lodges everything within one Daily period from "now",
+      // with a 7-day window so the lender has time to disburse.
+      let fromDateTime: string;
+      let toDateTime: string;
+      if (testCadence) {
+        const end = new Date(today);
+        end.setDate(today.getDate() + 7);
+        fromDateTime = today.toISOString();
+        toDateTime = end.toISOString();
+      } else {
+        ({ fromDateTime, toDateTime } = consentWindow(
+          installments.map((i) => i.dueDate),
+          FORTNIGHT_DAYS,
+        ));
+      }
 
+      // ---- 2. Create the consent at Qippay ---------------------------------
+      // Deliberately OUTSIDE the Firestore transaction below: a transaction
+      // body is re-run on contention (the consent sweep and the lender page
+      // both write this document), and re-running this call would leave a
+      // second, unrecorded consent at Qippay.
       const mandate = await createMandate({
         beneficiaryId,
         successUrl,
@@ -194,54 +286,109 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         installments,
       });
 
-      const now = FieldValue.serverTimestamp();
-      const attempts: PaymentConsentAttempt[] = existing?.attempts ?? [];
-      if (existing && REINITIABLE.has(existing.status)) {
-        attempts.push({
-          mandateId: existing.mandateId,
-          initiatedAt: existing.initiatedAt,
-          finalStatus: existing.status,
-          failureReason: existing.failureReason,
+      // ---- 3. Record it — unless another request got there first -----------
+      const seenMandateId = existing?.mandateId ?? null;
+      const stored = await adminDb.runTransaction(async (tx) => {
+        const fresh = await tx.get(appRef);
+        if (!fresh.exists) throw new AppError('NOT_FOUND', 404, 'Application not found');
+        const freshApp = fresh.data()!;
+        const current = freshApp.paymentConsent as PaymentConsent | undefined;
+
+        const changedUnderUs =
+          freshApp.status !== 'awaiting_payment_consent' ||
+          (current?.mandateId ?? null) !== seenMandateId ||
+          mustReuse(current);
+        if (changedUnderUs) {
+          return { won: false as const, current, status: freshApp.status as string };
+        }
+
+        const now = FieldValue.serverTimestamp();
+        const attempts: PaymentConsentAttempt[] = [...(current?.attempts ?? [])];
+        const superseded = current && REINITIABLE.has(current.status) ? current : null;
+        if (superseded) {
+          attempts.push({
+            mandateId: superseded.mandateId,
+            initiatedAt: superseded.initiatedAt,
+            finalStatus: superseded.status,
+            ...(superseded.failureReason ? { failureReason: superseded.failureReason } : {}),
+          });
+        }
+
+        const nextConsent: Record<string, unknown> = {
+          provider: 'qippay_setpay',
+          status: 'initiated',
+          mandateId: mandate.id,
+          hostedUrl: mandate.hostedUrl,
+          beneficiaryId,
+          scheduleSummary: {
+            currency: 'NZD',
+            totalAmountCents,
+            installments,
+          },
+          initiatedAt: now,
+          initiatedBy: auth.uid,
+          attempts,
+          ...(testCadence ? { testCadence } : {}),
+        };
+        if (mandate.expiresAt) {
+          nextConsent.expiresAt = Timestamp.fromDate(new Date(mandate.expiresAt));
+        }
+
+        tx.update(appRef, {
+          paymentConsent: nextConsent,
+          // Lets a late webhook for a replaced consent be traced to this loan.
+          ...(superseded
+            ? { supersededMandateIds: FieldValue.arrayUnion(superseded.mandateId) }
+            : {}),
+          'timeline.updatedAt': now,
+          // Application fee was implicitly $0; preserve the explicit number so
+          // downstream disburse math doesn't surprise the lender.
+          'loanDetails.applicationFee': applicationFee,
         });
-      }
 
-      const nextConsent: Record<string, unknown> = {
-        provider: 'qippay_setpay',
-        status: 'initiated',
-        mandateId: mandate.id,
-        hostedUrl: mandate.hostedUrl,
-        beneficiaryId,
-        scheduleSummary: {
-          currency: 'NZD',
-          totalAmountCents,
-          installments,
-        },
-        initiatedAt: now,
-        initiatedBy: auth.uid,
-        attempts,
-        ...(testCadence ? { testCadence } : {}),
-      };
-      if (mandate.expiresAt) {
-        nextConsent.expiresAt = Timestamp.fromDate(new Date(mandate.expiresAt));
-      }
-
-      tx.update(appRef, {
-        paymentConsent: nextConsent,
-        'timeline.updatedAt': now,
-        // Application fee was implicitly $0; preserve the explicit number so
-        // downstream disburse math doesn't surprise the lender.
-        'loanDetails.applicationFee': applicationFee,
+        return { won: true as const, supersededMandateId: superseded?.mandateId ?? null };
       });
 
-      return {
-        mandateId: mandate.id,
-        alreadyActive: false as const,
-        reused: false as const,
-        phoneHint,
-        totalAmountCents,
-        installments,
-      };
-    });
+      if (!stored.won) {
+        // A concurrent request recorded a consent first (double submit, second
+        // tab). Ours must not be left live and unrecorded at Qippay.
+        await retireMandate({
+          applicationId: id,
+          mandateId: mandate.id,
+          why: 'duplicate',
+          actor: auth.uid,
+          ip,
+        });
+        if (stored.status !== 'awaiting_payment_consent' || !stored.current?.mandateId) {
+          throw new AppError(
+            'CONFLICT',
+            409,
+            'This application changed while the bank authorisation was being set up. Reload the page and try again.',
+          );
+        }
+        result = fromStored(stored.current);
+      } else {
+        // The consent this one replaces can still be authorised in the
+        // borrower's banking app — cancel it so only one authority can exist.
+        if (stored.supersededMandateId) {
+          await retireMandate({
+            applicationId: id,
+            mandateId: stored.supersededMandateId,
+            why: 'superseded',
+            actor: auth.uid,
+            ip,
+          });
+        }
+        result = {
+          mandateId: mandate.id,
+          alreadyActive: false,
+          reused: false,
+          phoneHint,
+          totalAmountCents,
+          installments,
+        };
+      }
+    }
 
     if (!result.alreadyActive) {
       await auditLog({
@@ -253,7 +400,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         ipAddress: ip,
         changes: {
           mandateId: result.mandateId,
-          reused: 'reused' in result ? result.reused : false,
+          reused: result.reused,
           scheduleTotalCents: result.totalAmountCents,
           testCadence: testCadence ? testCadence.intervalMinutes : false,
         },

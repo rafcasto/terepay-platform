@@ -419,6 +419,7 @@ function OverviewTab({ data, onSelect }: { data: ReviewData; onSelect: (tab: Tab
           scheduledPayments={data.payments.scheduled}
           settledEarlyInstalments={data.payments.settlement?.instalmentsCleared ?? []}
           canRecord={data.isAssigned}
+          canSwitchToManual={data.payments.canSwitchToManual}
         />
       )}
 
@@ -427,6 +428,7 @@ function OverviewTab({ data, onSelect }: { data: ReviewData; onSelect: (tab: Tab
           applicationId={data.applicationId}
           scheduledPayments={data.payments.scheduled}
           canRecord={data.isAssigned}
+          manualSwitch={data.payments.manualSwitch ?? undefined}
         />
       )}
 

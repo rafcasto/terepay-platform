@@ -12,6 +12,7 @@ export const SYSTEM_ERROR_AREAS = [
   'application_document_upload',
   'qippay_webhook',
   'qippay_collection',
+  'qippay_consent',
   'other',
 ] as const;
 export type SystemErrorArea = (typeof SYSTEM_ERROR_AREAS)[number];
@@ -23,6 +24,7 @@ export const SYSTEM_ERROR_AREA_LABELS: Record<SystemErrorArea, string> = {
   application_document_upload: 'Application document upload',
   qippay_webhook: 'Qippay webhook',
   qippay_collection: 'Qippay instalment collection',
+  qippay_consent: 'Qippay bank authority',
   other: 'Other',
 };
 

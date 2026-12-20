@@ -15,6 +15,11 @@ type Props = {
   settledEarlyInstalments?: number[];
   /** Assigned lender — may record a missed instalment paid outside Qippay. */
   canRecord?: boolean;
+  /**
+   * Assigned lender on a live loan whose bank authority is active or was
+   * cancelled/revoked — may stop Qippay and collect the rest by hand.
+   */
+  canSwitchToManual?: boolean;
 };
 
 type RecordForm = { installmentNumber: number; paidOn: string; reference: string };
@@ -57,6 +62,20 @@ function writeOffNote(p: ScheduledPayment): string | undefined {
   return `${fmtNzd(p.writtenOffCents)} rounding waived — schedule said ${fmtNzd(p.originalAmountCents)}, above the bank authority limit`;
 }
 
+/** What Qippay last reported for this instalment, in plain words. */
+function qippayNote(p: ScheduledPayment): string | undefined {
+  const q = p.qippayInstalment;
+  if (!q) return undefined;
+  const attempts = `${q.attemptCount} ${q.attemptCount === 1 ? 'attempt' : 'attempts'}`;
+  const last = q.lastAttemptStatus
+    ? ` · last attempt ${q.lastAttemptStatus}${q.lastAttemptAt ? ` ${fmtDateTime(q.lastAttemptAt)}` : ''}`
+    : '';
+  const base = `Qippay: ${q.status} · ${attempts}${last}.`;
+  return q.stalled
+    ? `${base} The retry has stalled at Qippay and will not complete on its own — contact Qippay, or stop bank collection below.`
+    : base;
+}
+
 /**
  * Turn the raw instalment state into something an operator can read at a glance.
  * The key distinction is *why* an instalment has no Qippay ID yet:
@@ -86,7 +105,9 @@ function describe(p: ScheduledPayment, today: string, settledEarly: boolean): Ro
         return {
           label: 'Not collected',
           tone: 'danger',
-          note: 'Due date passed and Qippay has not confirmed a collection. Check with Qippay, or record the payment if the borrower paid TerePay directly.',
+          note:
+            qippayNote(p) ??
+            'Due date passed and Qippay has not confirmed a collection. Check with Qippay, or record the payment if the borrower paid TerePay directly.',
         };
       }
       return { label: 'Scheduled', tone: 'info', note: writeOffNote(p) ?? 'Lodged with bank' };
@@ -95,10 +116,10 @@ function describe(p: ScheduledPayment, today: string, settledEarly: boolean): Ro
         label: 'Retrying',
         tone: 'warning',
         suffix: p.retryCount > 0 ? `×${p.retryCount}` : undefined,
-        note: p.failureReason,
+        note: qippayNote(p) ?? p.failureReason,
       };
     case 'failed':
-      return { label: 'Failed', tone: 'danger', note: p.failureReason };
+      return { label: 'Failed', tone: 'danger', note: qippayNote(p) ?? p.failureReason };
     case 'cancelled':
       return { label: 'Cancelled', tone: 'neutral' };
     case 'pending':
@@ -130,12 +151,16 @@ export default function ScheduledPaymentsPanel({
   scheduledPayments: initial,
   settledEarlyInstalments = [],
   canRecord = false,
+  canSwitchToManual = false,
 }: Props) {
   const router = useRouter();
   const [payments, setPayments] = useState<ScheduledPayment[]>(initial);
   const [form, setForm] = useState<RecordForm | null>(null);
   const [isSaving, startSaving] = useTransition();
   const [isChecking, startChecking] = useTransition();
+  const [isSwitching, startSwitching] = useTransition();
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchReason, setSwitchReason] = useState('');
   const [isScheduling, startScheduling] = useTransition();
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -235,6 +260,58 @@ export default function ScheduledPaymentsPanel({
       `Instalment ${p.installmentNumber} recorded payment removed.`,
     );
   };
+  const unpaidCount = payments.filter((p) => p.status !== 'success').length;
+
+  const switchToManual = () => {
+    const reason = switchReason.trim();
+    if (reason.length < 10) {
+      setError('Give a reason of at least 10 characters');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    startSwitching(async () => {
+      const route = `/api/applications/${applicationId}/consent/cancel`;
+      try {
+        const res = await fetch(route, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        });
+        const data = await res.json().catch(() => null);
+        if (data === null) {
+          reportClientError({
+            area: 'qippay_collection',
+            message: 'Non-JSON response cancelling the SetPay authority',
+            httpStatus: res.status,
+            applicationId,
+            route,
+          });
+          setError(
+            'Could not confirm the cancellation. Reload the page to see whether bank collection was stopped before recording any payment.',
+          );
+          return;
+        }
+        if (!res.ok) {
+          setError(data.error?.message ?? 'Could not stop bank collection');
+          return;
+        }
+        // The page now renders the manual repayments panel for this loan.
+        router.refresh();
+      } catch {
+        reportClientError({
+          area: 'qippay_collection',
+          message: 'Network error cancelling the SetPay authority',
+          applicationId,
+          route,
+        });
+        setError(
+          'Network error. Reload the page to see whether bank collection was stopped before recording any payment.',
+        );
+      }
+    });
+  };
+
   const failedCount = payments.filter((p) => p.status === 'failed').length;
   const pendingCount = payments.filter((p) => p.status === 'pending').length;
 
@@ -491,6 +568,82 @@ export default function ScheduledPaymentsPanel({
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {canSwitchToManual && unpaidCount > 0 && (
+        <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
+          {!switchOpen ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="max-w-[60ch] text-xs text-[var(--text-muted)]">
+                If the bank authority can no longer be relied on, you can cancel it at Qippay and
+                record the remaining repayments by hand.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setNotice(null);
+                  setSwitchOpen(true);
+                }}
+                disabled={isSaving || form !== null}
+                className="rounded-[10px] border border-[var(--danger-700)]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[var(--danger-700)] transition-colors hover:bg-[var(--danger-50)] disabled:opacity-50"
+              >
+                Cancel SetPay and collect manually
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-[var(--radius-md)] border border-[var(--danger-700)]/30 bg-[var(--danger-50)] p-4">
+              <h3 className="text-sm font-semibold text-[var(--text-strong)]">
+                Cancel SetPay and collect manually
+              </h3>
+              <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-snug text-[var(--text-body)]">
+                <li>
+                  The bank authority is cancelled at Qippay, along with every instalment lodged
+                  against it. This cannot be undone — collecting by bank again needs a new
+                  authority from the borrower.
+                </li>
+                <li>
+                  Instalments Qippay has already collected stay paid. The other {unpaidCount}{' '}
+                  {unpaidCount === 1 ? 'instalment becomes' : 'instalments become'} yours to
+                  record as the borrower pays TerePay directly.
+                </li>
+                <li>
+                  Nothing changes unless Qippay confirms the cancellation. The loan, its due
+                  dates, interest and fees are unchanged — tell the borrower how to pay.
+                </li>
+              </ul>
+              <label className="mt-3 block text-[11px] font-semibold text-[var(--text-muted)]">
+                Reason (kept on the audit trail)
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  value={switchReason}
+                  onChange={(e) => setSwitchReason(e.target.value)}
+                  placeholder="For example: Qippay's retry stalled on instalment 1 and the borrower will pay by bank transfer"
+                  className="mt-1 w-full rounded-[var(--radius-md)] border border-[var(--border-default)] bg-white px-2 py-1.5 text-xs text-[var(--text-body)] focus:border-[var(--orange-400)] focus:outline-none focus:ring-2 focus:ring-[var(--orange-400)]"
+                />
+              </label>
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSwitchOpen(false)}
+                  disabled={isSwitching}
+                  className="px-2 py-1 text-xs text-[var(--text-muted)] hover:underline disabled:opacity-50"
+                >
+                  Keep bank collection
+                </button>
+                <button
+                  type="button"
+                  onClick={switchToManual}
+                  disabled={isSwitching || switchReason.trim().length < 10}
+                  className="rounded-[10px] bg-[var(--danger-700)] px-3 py-1.5 text-xs font-semibold text-white transition-[filter] hover:brightness-110 disabled:opacity-50"
+                >
+                  {isSwitching ? 'Cancelling at Qippay…' : 'Cancel authority and switch'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

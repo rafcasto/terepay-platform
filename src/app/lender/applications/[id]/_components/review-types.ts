@@ -215,6 +215,10 @@ export type ReviewData = {
      * written without a SetPay mandate); the lender records repayments by hand.
      */
     mode: 'qippay' | 'manual';
+    /** Assigned lender may cancel the SetPay authority and collect by hand. */
+    canSwitchToManual: boolean;
+    /** Present when the lender cancelled the SetPay authority on this loan. */
+    manualSwitch: { on: string; byName?: string; reason: string } | null;
     /** Whether the sweep assesses arrears on its own; off → lender runs it by hand. */
     arrearsAutoEnabled: boolean;
     /** Assigned lender on a live (disbursed/active) loan may run the arrears engine. */

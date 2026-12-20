@@ -29,6 +29,77 @@ type QippayWebhookBody = {
   payload: { epcId: string };
 };
 
+/**
+ * Put a webhook we could not act on in front of an admin. An event that
+ * matches no loan used to leave a console line at most, so a payment notice
+ * could go nowhere without anyone knowing. Stores the event name, ids and the
+ * payload's field NAMES only — never its values.
+ */
+async function reportUnprocessedWebhook(opts: {
+  code: 'WEBHOOK_NO_CONSENT_ID' | 'WEBHOOK_UNMATCHED_CONSENT' | 'WEBHOOK_UNKNOWN_EVENT' | 'WEBHOOK_PROCESSING_ERROR';
+  message: string;
+  event: string;
+  epcId?: string | null;
+  applicationId?: string | null;
+  payloadKeys?: string;
+}): Promise<void> {
+  await recordSystemError({
+    source: 'server',
+    area: 'qippay_webhook',
+    code: opts.code,
+    message: opts.message,
+    httpStatus: 200,
+    applicationId: opts.applicationId ?? null,
+    route: '/api/webhooks/qippay',
+    context: {
+      event: opts.event.slice(0, 64),
+      epcId: opts.epcId ? opts.epcId.slice(0, 64) : null,
+      ...(opts.payloadKeys ? { payloadKeys: opts.payloadKeys } : {}),
+    },
+  });
+}
+
+/**
+ * An event named a consent that is not the current mandate of any loan. If a
+ * loan replaced that consent with a newer one, say so — an authorised consent
+ * nobody is using has to be cancelled with Qippay.
+ */
+async function reportUnmatchedConsent(epcId: string, event: string): Promise<void> {
+  let applicationId: string | null = null;
+  try {
+    const snap = await adminDb
+      .collection('loanApplications')
+      .where('supersededMandateIds', 'array-contains', epcId)
+      .limit(1)
+      .get();
+    applicationId = snap.empty ? null : snap.docs[0].id;
+  } catch {
+    // Lookup is diagnostic only.
+  }
+
+  console.warn('[webhooks/qippay] no application for epcId', { event, epcId, applicationId });
+  await auditLog({
+    userId: 'system:qippay_webhook',
+    action: 'qippay_webhook_unmatched_consent',
+    targetId: applicationId ?? epcId,
+    targetType: 'application',
+    outcome: 'failure',
+    errorDetail: applicationId
+      ? 'event is for a consent this application replaced'
+      : 'no application for epcId',
+    changes: { epcId, event },
+  });
+  await reportUnprocessedWebhook({
+    code: 'WEBHOOK_UNMATCHED_CONSENT',
+    message: applicationId
+      ? `Qippay "${event}" is for a bank authority this loan replaced — check it is cancelled at Qippay`
+      : `Qippay "${event}" names a bank authority that matches no loan`,
+    event,
+    epcId,
+    applicationId,
+  });
+}
+
 async function findApplicationByMandateId(epcId: string) {
   const snap = await adminDb
     .collection('loanApplications')
@@ -87,6 +158,24 @@ export async function POST(request: NextRequest) {
     // early-repayment sweep reconciles). Nothing to act on here.
     if (event !== 'payment.status.success') {
       console.warn('[webhooks/qippay] Missing epcId in payload', { event });
+      const eventName = typeof event === 'string' ? event : 'unknown';
+      const payloadKeys =
+        payload && typeof payload === 'object'
+          ? Object.keys(payload).slice(0, 20).join(',').slice(0, 200)
+          : '';
+      await auditLog({
+        userId: 'system:qippay_webhook',
+        action: 'qippay_webhook_no_consent_id',
+        targetType: 'application',
+        outcome: 'failure',
+        changes: { event: eventName, payloadKeys },
+      });
+      await reportUnprocessedWebhook({
+        code: 'WEBHOOK_NO_CONSENT_ID',
+        message: `Qippay "${eventName}" carried no consent id, so it could not be matched to a loan`,
+        event: eventName,
+        payloadKeys,
+      });
     }
     return NextResponse.json({ received: false, reason: 'missing_epc_id' });
   }
@@ -136,6 +225,12 @@ export async function POST(request: NextRequest) {
           outcome: 'failure',
           changes: { epcId, event },
         });
+        await reportUnprocessedWebhook({
+          code: 'WEBHOOK_UNKNOWN_EVENT',
+          message: `Qippay sent an event type TerePay does not handle: "${String(event).slice(0, 64)}"`,
+          event: String(event),
+          epcId,
+        });
     }
   } catch (err) {
     // Log but still return 200 — we don't want Qippay to retry a processing error
@@ -147,6 +242,12 @@ export async function POST(request: NextRequest) {
       outcome: 'failure',
       errorDetail: err instanceof Error ? err.message : String(err),
       changes: { epcId, event },
+    });
+    await reportUnprocessedWebhook({
+      code: 'WEBHOOK_PROCESSING_ERROR',
+      message: `Qippay "${String(event).slice(0, 64)}" was received but could not be processed`,
+      event: String(event),
+      epcId,
     });
   }
 
@@ -209,15 +310,7 @@ async function recordDroppedWebhook(rawBody: string): Promise<void> {
 async function handleConsentOutcome(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) {
-    console.warn('[webhooks/qippay] consent event — no app found for epcId', { event, epcId });
-    await auditLog({
-      userId: 'system:qippay_webhook',
-      action: `qippay_webhook_${event.replace(/\./g, '_')}`,
-      targetType: 'application',
-      outcome: 'failure',
-      errorDetail: 'no application for epcId',
-      changes: { epcId, event },
-    });
+    await reportUnmatchedConsent(epcId, event);
     return;
   }
 
@@ -247,7 +340,7 @@ async function handleConsentOutcome(epcId: string, event: string): Promise<void>
 async function handlePaymentSuccess(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) {
-    console.warn('[webhooks/qippay] payment success — no app found for epcId', { event, epcId });
+    await reportUnmatchedConsent(epcId, event);
     return;
   }
 
@@ -294,7 +387,10 @@ function dueInstalmentIndex(payments: ScheduledPayment[]): number {
 
 async function handlePaymentRetry(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
-  if (!app) return;
+  if (!app) {
+    await reportUnmatchedConsent(epcId, event);
+    return;
+  }
 
   const installmentNumber = await adminDb.runTransaction(async (tx) => {
     const snap = await tx.get(app.ref);
@@ -330,7 +426,10 @@ async function handlePaymentRetry(epcId: string, event: string): Promise<void> {
 
 async function handlePaymentFailure(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
-  if (!app) return;
+  if (!app) {
+    await reportUnmatchedConsent(epcId, event);
+    return;
+  }
 
   const installmentNumber = await adminDb.runTransaction(async (tx) => {
     const snap = await tx.get(app.ref);
@@ -379,7 +478,10 @@ async function handlePaymentFailure(epcId: string, event: string): Promise<void>
 
 async function handleConsentRevoked(epcId: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
-  if (!app) return;
+  if (!app) {
+    await reportUnmatchedConsent(epcId, 'enduring.status.revoked');
+    return;
+  }
 
   const now = FieldValue.serverTimestamp();
   await adminDb.runTransaction(async (tx) => {
