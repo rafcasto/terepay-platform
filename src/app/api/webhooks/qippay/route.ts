@@ -8,8 +8,10 @@ import {
   WEBHOOK_SIG_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
 } from '@/lib/qippay/verify-webhook';
-import { getDetailedConsentStatus, totalCountComplete } from '@/lib/qippay/setpay-client';
 import { reconcileConsent } from '@/lib/qippay/reconcile-consent';
+import { reconcilePaymentStatus } from '@/lib/qippay/reconcile-payments';
+import { nzToday } from '@/lib/qippay/schedule-installments';
+import type { ScheduledPayment } from '@/types/application';
 import { syncLoanRecord } from '@/lib/loan/loan-record';
 import { isQippayEnabled } from '@/lib/qippay/feature';
 import { sendConsentRevokedNotice } from '@/lib/loan/consent-revoked-notice';
@@ -80,23 +82,34 @@ export async function POST(request: NextRequest) {
   const epcId = payload?.epcId;
 
   if (!epcId) {
-    console.warn('[webhooks/qippay] Missing epcId in payload', { event });
+    // Qippay sends a consent-less `payment.status.success` next to every
+    // `setpay.status.success` (and for PayBy payoffs, which the hourly
+    // early-repayment sweep reconciles). Nothing to act on here.
+    if (event !== 'payment.status.success') {
+      console.warn('[webhooks/qippay] Missing epcId in payload', { event });
+    }
     return NextResponse.json({ received: false, reason: 'missing_epc_id' });
   }
 
   // 6. Dispatch by event type
   try {
     switch (event) {
+      // Qippay sends `setpay.status.*` for SetPay instalments (observed in
+      // production, Dec 2026); the `payment.status.success` / `.failure`
+      // names are kept for the older documented contract.
+      case 'setpay.status.success':
       case 'payment.status.success':
-        await handlePaymentSuccess(epcId);
+        await handlePaymentSuccess(epcId, event);
         break;
 
       case 'setpay.status.retry':
-        await handlePaymentRetry(epcId);
+      case 'setpay.status.retrying':
+        await handlePaymentRetry(epcId, event);
         break;
 
+      case 'setpay.status.failed':
       case 'setpay.status.failure':
-        await handlePaymentFailure(epcId);
+        await handlePaymentFailure(epcId, event);
         break;
 
       case 'enduring.status.revoked':
@@ -226,55 +239,23 @@ async function handleConsentOutcome(epcId: string, event: string): Promise<void>
   });
 }
 
-async function handlePaymentSuccess(epcId: string): Promise<void> {
+/**
+ * A collection settled. Qippay's notice says which consent, not which
+ * instalment, so re-read the consent status and let the shared reconciler map
+ * the per-period counts onto the schedule (it also re-syncs the loan record).
+ */
+async function handlePaymentSuccess(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) {
-    console.warn('[webhooks/qippay] payment.status.success — no app found for epcId', epcId);
+    console.warn('[webhooks/qippay] payment success — no app found for epcId', { event, epcId });
     return;
   }
 
-  // Query Qippay for the real-time count_complete so we know which instalment settled
-  const detailed = await getDetailedConsentStatus(epcId);
-  const countComplete = totalCountComplete(detailed);
-
-  if (countComplete === 0) {
-    console.warn('[webhooks/qippay] payment.status.success but count_complete=0', { epcId });
-    return;
-  }
-
-  await adminDb.runTransaction(async (tx) => {
-    const snap = await tx.get(app.ref);
-    if (!snap.exists) return;
-    const data = snap.data()!;
-
-    const payments: Record<string, unknown>[] = Array.isArray(data.scheduledPayments)
-      ? (data.scheduledPayments as Record<string, unknown>[])
-      : [];
-
-    // Mark all instalments whose installmentNumber ≤ countComplete as success
-    // (handles the case where multiple payments settle between webhook calls).
-    let changed = false;
-    const updated = payments.map((p) => {
-      const num = p.installmentNumber as number;
-      if (num <= countComplete && p.status !== 'success') {
-        changed = true;
-        // Timestamp.now(), not FieldValue.serverTimestamp() — sentinels are
-        // rejected inside array elements by Firestore.
-        return { ...p, status: 'success', completedAt: Timestamp.now() };
-      }
-      return p;
-    });
-
-    if (!changed) return;
-
-    tx.update(app.ref, {
-      scheduledPayments: updated,
-      'timeline.updatedAt': FieldValue.serverTimestamp(),
-    });
+  const result = await reconcilePaymentStatus({
+    applicationId: app.ref.id,
+    callerUid: 'system:qippay_webhook',
+    auditAction: 'setpay_payment_success_reconciled',
   });
-
-  // Keep the canonical loan record (portfolio + statements) in sync.
-  await syncLoanRecord(app.ref.id);
 
   await auditLog({
     userId: 'system:qippay_webhook',
@@ -282,45 +263,60 @@ async function handlePaymentSuccess(epcId: string): Promise<void> {
     targetId: app.ref.id,
     targetType: 'application',
     outcome: 'success',
-    changes: { epcId, countComplete },
+    changes: {
+      epcId,
+      event,
+      changed: result.changed,
+      paidCount: result.scheduledPayments.filter((p) => p.status === 'success').length,
+    },
   });
 }
 
-async function handlePaymentRetry(epcId: string): Promise<void> {
+/**
+ * The instalment a retry / failure notice is about: the earliest one still
+ * with Qippay that has fallen due. Qippay collects in the early hours of the
+ * NZ due date, so a future-dated instalment is never the one that failed.
+ * Returns -1 when nothing is due (stale or duplicate notice).
+ */
+function dueInstalmentIndex(payments: ScheduledPayment[]): number {
+  const today = nzToday();
+  const now = Date.now();
+  let best = -1;
+  payments.forEach((p, i) => {
+    if (p.manualRecord) return;
+    if (p.status !== 'scheduled' && p.status !== 'retrying') return;
+    const due = p.dueAt ? Date.parse(p.dueAt) <= now : p.dueDate <= today;
+    if (!due) return;
+    if (best === -1 || p.installmentNumber < payments[best].installmentNumber) best = i;
+  });
+  return best;
+}
+
+async function handlePaymentRetry(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) return;
 
-  await adminDb.runTransaction(async (tx) => {
+  const installmentNumber = await adminDb.runTransaction(async (tx) => {
     const snap = await tx.get(app.ref);
-    if (!snap.exists) return;
-    const data = snap.data()!;
-
-    const payments: Record<string, unknown>[] = Array.isArray(data.scheduledPayments)
-      ? (data.scheduledPayments as Record<string, unknown>[])
+    if (!snap.exists) return null;
+    const payments: ScheduledPayment[] = Array.isArray(snap.data()!.scheduledPayments)
+      ? [...(snap.data()!.scheduledPayments as ScheduledPayment[])]
       : [];
-
-    // Mark the first scheduled/retrying payment as retrying and bump retryCount
-    let applied = false;
-    const updated = payments.map((p) => {
-      if (!applied && (p.status === 'scheduled' || p.status === 'retrying')) {
-        applied = true;
-        return {
-          ...p,
-          status: 'retrying',
-          retryCount: ((p.retryCount as number) ?? 0) + 1,
-        };
-      }
-      return p;
-    });
-
-    if (!applied) return;
+    const idx = dueInstalmentIndex(payments);
+    if (idx === -1) return null;
+    payments[idx] = {
+      ...payments[idx],
+      status: 'retrying',
+      retryCount: (payments[idx].retryCount ?? 0) + 1,
+    };
     tx.update(app.ref, {
-      scheduledPayments: updated,
+      scheduledPayments: payments,
       'timeline.updatedAt': FieldValue.serverTimestamp(),
     });
+    return payments[idx].installmentNumber;
   });
 
-  await syncLoanRecord(app.ref.id);
+  if (installmentNumber !== null) await syncLoanRecord(app.ref.id);
 
   await auditLog({
     userId: 'system:qippay_webhook',
@@ -328,45 +324,48 @@ async function handlePaymentRetry(epcId: string): Promise<void> {
     targetId: app.ref.id,
     targetType: 'application',
     outcome: 'success',
-    changes: { epcId },
+    changes: { epcId, event, installmentNumber },
   });
 }
 
-async function handlePaymentFailure(epcId: string): Promise<void> {
+async function handlePaymentFailure(epcId: string, event: string): Promise<void> {
   const app = await findApplicationByMandateId(epcId);
   if (!app) return;
 
-  await adminDb.runTransaction(async (tx) => {
+  const installmentNumber = await adminDb.runTransaction(async (tx) => {
     const snap = await tx.get(app.ref);
-    if (!snap.exists) return;
-    const data = snap.data()!;
-
-    const payments: Record<string, unknown>[] = Array.isArray(data.scheduledPayments)
-      ? (data.scheduledPayments as Record<string, unknown>[])
+    if (!snap.exists) return null;
+    const payments: ScheduledPayment[] = Array.isArray(snap.data()!.scheduledPayments)
+      ? [...(snap.data()!.scheduledPayments as ScheduledPayment[])]
       : [];
-
-    let applied = false;
-    const updated = payments.map((p) => {
-      if (!applied && (p.status === 'scheduled' || p.status === 'retrying')) {
-        applied = true;
-        return {
-          ...p,
-          status: 'failed',
-          failedAt: Timestamp.now(),
-          failureReason: 'setpay.status.failure — max retries exceeded',
-        };
-      }
-      return p;
-    });
-
-    if (!applied) return;
+    const idx = dueInstalmentIndex(payments);
+    if (idx === -1) return null;
+    payments[idx] = {
+      ...payments[idx],
+      status: 'failed',
+      failedAt: Timestamp.now(),
+      failureReason: `Qippay reported the collection failed (${event})`,
+    };
     tx.update(app.ref, {
-      scheduledPayments: updated,
+      scheduledPayments: payments,
       'timeline.updatedAt': FieldValue.serverTimestamp(),
     });
+    return payments[idx].installmentNumber;
   });
 
-  await syncLoanRecord(app.ref.id);
+  if (installmentNumber !== null) {
+    await syncLoanRecord(app.ref.id);
+    // A failed collection is customer-impacting: surface it in the Error Log.
+    await recordSystemError({
+      source: 'server',
+      area: 'qippay_collection',
+      code: 'COLLECTION_FAILED',
+      message: `Qippay could not collect instalment #${installmentNumber}`,
+      applicationId: app.ref.id,
+      route: '/api/webhooks/qippay',
+      context: { event, epcId, installmentNumber },
+    });
+  }
 
   await auditLog({
     userId: 'system:qippay_webhook',
@@ -374,7 +373,7 @@ async function handlePaymentFailure(epcId: string): Promise<void> {
     targetId: app.ref.id,
     targetType: 'application',
     outcome: 'failure',
-    changes: { epcId },
+    changes: { epcId, event, installmentNumber },
   });
 }
 

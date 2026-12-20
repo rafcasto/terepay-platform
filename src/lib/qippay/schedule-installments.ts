@@ -87,6 +87,38 @@ function checkAlreadyScheduledUpstream(
     : { outcome: 'not_found' };
 }
 
+/** Largest rounding difference waived automatically (cents). */
+const MAX_ROUNDING_WRITE_OFF_CENTS = 100;
+
+/**
+ * When Qippay rejects the FINAL instalment for exceeding the consent's
+ * per-period limit by a rounding difference, the amount to lodge instead.
+ *
+ * The limit is not stored on older consents, but they were all created with
+ * the regular instalment as the limit — the largest of the other instalments.
+ * Returns null for anything else (another error, not the last instalment, or a
+ * gap too big to be rounding), which is then recorded as a normal failure.
+ */
+export function roundingWriteOff(
+  p: Pick<ScheduledPayment, 'installmentNumber' | 'amountCents'>,
+  all: Pick<ScheduledPayment, 'installmentNumber' | 'amountCents'>[],
+  err: unknown,
+): { limitCents: number; writtenOffCents: number } | null {
+  const message = err instanceof Error ? err.message : String(err);
+  if (!/max_amount/i.test(message)) return null;
+  if (err instanceof AppError && err.statusCode >= 500) return null;
+
+  const last = Math.max(...all.map((q) => q.installmentNumber));
+  if (p.installmentNumber !== last) return null;
+
+  const others = all.filter((q) => q.installmentNumber !== p.installmentNumber);
+  if (others.length === 0) return null;
+  const limitCents = Math.max(...others.map((q) => q.amountCents));
+  const writtenOffCents = p.amountCents - limitCents;
+  if (writtenOffCents <= 0 || writtenOffCents > MAX_ROUNDING_WRITE_OFF_CENTS) return null;
+  return { limitCents, writtenOffCents };
+}
+
 export type ScheduleInstallmentsResult = {
   /** Instalments now lodged with Qippay (scheduled/retrying/success). */
   scheduledCount: number;
@@ -212,6 +244,13 @@ export async function scheduleInstallments(opts: {
   const failures: { installmentNumber: number; code: string; reason: string }[] = [];
   // Instalments found already scheduled at Qippay and adopted without a re-send.
   const adopted: number[] = [];
+  // Final instalments lodged at the consent limit with cents waived.
+  const writeOffs: {
+    installmentNumber: number;
+    originalAmountCents: number;
+    lodgedAmountCents: number;
+    writtenOffCents: number;
+  }[] = [];
   // Detailed consent status, fetched lazily the first time a re-send is
   // considered and invalidated after every POST so the per-period counts
   // always include what this run has already lodged.
@@ -306,11 +345,11 @@ export async function scheduleInstallments(opts: {
     }
 
     attempted++;
-    try {
-      const scheduled = await schedulePayment({
+    const lodge = (amountCents: number) =>
+      schedulePayment({
         epcId: consent.mandateId,
         beneficiaryId,
-        amountCents: p.amountCents,
+        amountCents,
         scheduledFor: scheduledForOf(p),
         statementParticulars: 'TerePay',
         statementCode: `Inst${p.installmentNumber}`,
@@ -319,18 +358,48 @@ export async function scheduleInstallments(opts: {
         successUrl,
         failureUrl,
       });
+    try {
+      let scheduled: Awaited<ReturnType<typeof schedulePayment>>;
+      let writeOff: { limitCents: number; writtenOffCents: number } | null = null;
+      try {
+        scheduled = await lodge(p.amountCents);
+      } catch (err) {
+        // Consents created before the limit fix allow exactly the regular
+        // instalment per fortnight, and the amortised final one can round a
+        // few cents above it. Qippay rejected the request outright (4xx, not
+        // a timeout), so nothing was lodged: send it once more at the limit
+        // and waive the difference in the borrower's favour.
+        writeOff = roundingWriteOff(p, payments, err);
+        if (!writeOff) throw err;
+        scheduled = await lodge(writeOff.limitCents);
+      }
 
       // Success — drop any prior failureReason for a clean row.
       const { failureReason: _drop, ...rest } = p;
       void _drop;
       payments[i] = {
         ...rest,
+        ...(writeOff
+          ? {
+              amountCents: writeOff.limitCents,
+              originalAmountCents: p.amountCents,
+              writtenOffCents: writeOff.writtenOffCents,
+            }
+          : {}),
         status: 'scheduled',
         qippayPaymentId: scheduled.paymentId,
         scheduledAt: Timestamp.now(),
         lastAttemptAt: Timestamp.now(),
         scheduleAttempts: (p.scheduleAttempts ?? 0) + 1,
       };
+      if (writeOff) {
+        writeOffs.push({
+          installmentNumber: p.installmentNumber,
+          originalAmountCents: p.amountCents,
+          lodgedAmountCents: writeOff.limitCents,
+          writtenOffCents: writeOff.writtenOffCents,
+        });
+      }
       detailed = null; // upstream counts changed
     } catch (err) {
       detailed = null; // the request may have landed — never reuse stale counts
@@ -372,6 +441,18 @@ export async function scheduleInstallments(opts: {
   const lodgedStatuses: ScheduledPayment['status'][] = ['scheduled', 'retrying', 'success'];
   const scheduledCount = payments.filter((p) => lodgedStatuses.includes(p.status)).length;
   const pendingCount = payments.filter((p) => p.status === 'pending').length;
+
+  for (const w of writeOffs) {
+    await auditLog({
+      userId: actor,
+      action: 'setpay_instalment_rounding_written_off',
+      targetId: applicationId,
+      targetType: 'application',
+      outcome: 'success',
+      ipAddress: ip,
+      changes: { mandateId: consent.mandateId, ...w },
+    });
+  }
 
   if (attempted > 0 || adopted.length > 0) {
     await auditLog({

@@ -129,6 +129,21 @@ export interface ScheduledPayment {
    * flag off — see `qippayEnabled`). Absent on instalments Qippay collected.
    */
   manualRecord?: ManualPaymentRecord;
+  /**
+   * NZ date (YYYY-MM-DD) the instalment was first seen still uncollected the
+   * day after it fell due. Set once by the hourly due-instalment sweep; kept
+   * even if a later Qippay retry or a recorded transfer settles it.
+   */
+  collectionMissedOn?: string;
+  /**
+   * Amount on the borrower's schedule before a rounding write-off. Present only
+   * when `writtenOffCents` is set: the final amortised instalment exceeded the
+   * SetPay consent's per-period limit by a few cents and was lodged at the
+   * limit instead (`amountCents`), the difference waived in the borrower's favour.
+   */
+  originalAmountCents?: number;
+  /** Cents waived on this instalment (see `originalAmountCents`). */
+  writtenOffCents?: number;
 }
 
 /**
@@ -137,6 +152,12 @@ export interface ScheduledPayment {
  * instalment as received from the application page.
  */
 export interface ManualPaymentRecord {
+  /**
+   * True when the loan is collected by Qippay but this instalment was missed
+   * there and the borrower paid TerePay directly instead. Such instalments are
+   * excluded when mapping Qippay's collected count onto the schedule.
+   */
+  outsideQippay?: boolean;
   /** NZ calendar date the money was received (YYYY-MM-DD). */
   paidOn: string;
   /** Free-text reference — bank transfer reference, receipt number, etc. */
